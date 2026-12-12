@@ -104,6 +104,8 @@ Permission and runtime-update modes are saved in `~/.pi/agent/antigravity-acp-pr
 
 ## Development
 
+[Set up the commit-message hook](docs/COMMIT-HOOK.md) once per clone.
+
 ```bash
 npm run check
 npm run test:real-acp  # initializes the installed Antigravity ACP server

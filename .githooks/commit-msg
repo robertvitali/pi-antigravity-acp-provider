@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Fleet commit-message structure check. Does not attest review execution,
+# independence, review target, exception eligibility, or permission to push.
+# The authorized review workflow owns those checks. No installation side effects.
+set -euo pipefail
+export LC_ALL=C
+fail() { printf 'commit-msg: %s\n' "$*" >&2; exit 1; }
+[[ $# == 1 && -f $1 && -r $1 ]] || fail 'expected one readable commit message file'
+git rev-parse --git-dir >/dev/null || fail 'not a Git repository'
+# Git commit-msg has no reliable operation/ancestry argument. Never infer skip
+# eligibility from HEAD, GIT_REFLOG_ACTION, filename patterns or diff size.
+# Explicit owner overrides have their own record; never fabricate review provenance.
+comment=$(git config --get core.commentString || git config --get core.commentChar || printf '#')
+[[ -n $comment && $comment != auto ]] || fail 'automatic comment prefix cannot be resolved safely; configure a fixed prefix'
+# Compare a literal prefix, not a regex supplied by configuration.
+clean=$(FLEET_COMMENT_PREFIX="$comment" awk '
+  BEGIN { prefix = ENVIRON["FLEET_COMMENT_PREFIX"] }
+  index($0, prefix " ------------------------ >8 ------------------------") == 1 {exit}
+  index($0, prefix) != 1 {print}
+' "$1")
+# Validate the raw subject too: git commit -m/-F can retain comment lines.
+subject=$(sed -n "/[^ $(printf '\t\r')]/{p;q;}" "$1")
+[[ $subject != "$comment"* ]] || fail 'subject must be the first nonblank line; remove leading comment lines'
+subject_re='^(feat|fix|chore|docs|style|refactor|perf|test|build|ci|revert)(\([^()[:cntrl:]]+\))?!?: [^[:space:]].*$'
+printf '%s\n' "$subject" | grep -Eq "$subject_re" || fail 'subject must use type(scope)!: description; scope and ! are optional; allowed types: feat fix chore docs style refactor perf test build ci revert'
+trailers=$(printf '%s\n' "$clean" | git interpret-trailers --parse) || fail 'cannot parse trailers'
+review_count=0
+override_count=0
+reviewer_id_re='(codex|Claude Code|omc-(code-reviewer|security-reviewer|critic|fallback)|code-reviewer|security-reviewer|critic|style-reviewer|performance-reviewer|api-reviewer)(/(claude-subscription|codex-subscription|openai-codex|cursor-subscription|antigravity-acp))?'
+review_re="^Reviewed-by: (${reviewer_id_re} \([^()]*[^()[:space:]][^()]*\)|[A-Za-z0-9][A-Za-z0-9 ._/-]* \(human\)) (—|-) (PASS|APPROVE|ACCEPT|REVISE|REQUEST CHANGES|REQUEST\.CHANGES|REJECT|FAIL|UNAVAILABLE)($|[^A-Za-z0-9_])"
+author_re='^Co-Authored-By: [^<>]*[^<>[:space:]][^<>]* <[^<>[:space:]@]+@[^<>[:space:]@]+>$'
+override_re='^Review-override: owner; record: [^[:space:]].*$'
+# A capacity release records a released binding reviewer; it never counts as a review.
+percent_re='[0-9]+(\.[0-9]+)?%'
+class_re='(code|security|critic|style|performance|api)'
+capacity_re="^Review-capacity-release: ${class_re} ${reviewer_id_re} \([^()]*[^()[:space:]][^()]*\) (—|-) ${percent_re} < ${percent_re}; record: [^[:space:]].*$"
+provider_re='^Co-Authored-By: (Claude .*\([^)]+\) <noreply@anthropic\.com>|OpenAI Codex .*\([^)]+\) <(codex|noreply)@openai\.com>|Cursor \([^()]*[^()[:space:]][^()]*\) <noreply@cursor\.com>)$'
+while IFS= read -r line; do
+  key=${line%%:*}
+  case $(printf '%s' "$key" | tr '[:upper:]' '[:lower:]') in
+    reviewed-by)
+      if printf '%s\n' "$line" | grep -iEq '^Reviewed-by: skipped([[:space:]]|$)'; then fail 'skipped review claims are not accepted'; fi
+      printf '%s\n' "$line" | grep -iEq "$review_re" || fail 'each Reviewed-by needs reviewer (actual model) — verdict; unverified skipped claims are not accepted'
+      if printf '%s\n' "$line" | tr -s '[:space:]' ' ' | grep -iEq "^Reviewed-by: ${reviewer_id_re} \(human\) (—|-) "; then fail 'reserved AI reviewer identity requires an actual model, not human'; fi
+      review_count=$((review_count+1))
+      ;;
+    review-override)
+      printf '%s\n' "$line" | grep -iEq "$override_re" || fail 'each Review-override needs owner; record: <nonblank label>'
+      override_count=$((override_count+1))
+      ;;
+    review-capacity-release)
+      printf '%s\n' "$line" | grep -iEq "$capacity_re" || fail 'each Review-capacity-release needs <class> <reviewer> (<model>) — <remaining>% < <reserve>%; record: <nonblank label>'
+      if printf '%s\n' "$line" | tr -s '[:space:]' ' ' | grep -iEq "^Review-capacity-release: ${class_re} ${reviewer_id_re} \( *human *\) (—|-) "; then fail 'capacity release names an AI reviewer and its actual model, not human'; fi
+      ;;
+    co-authored-by)
+      printf '%s\n' "$line" | grep -iEq "$author_re" || fail 'malformed Co-Authored-By identity'
+      if printf '%s\n' "$line" | grep -iEq '(^Co-Authored-By: (OpenAI Codex|Claude|Cursor)([[:space:](]|$)|<[^>]*@(anthropic|openai|cursor)\.com>$)'; then
+        printf '%s\n' "$line" | grep -iEq "$provider_re" || fail 'malformed AI Co-Authored-By: Anthropic/OpenAI/Cursor model attribution'
+      fi
+      ;;
+  esac
+done < <(printf '%s\n' "$trailers")
+((review_count > 0 || override_count > 0)) || fail 'missing Reviewed-by or owner Review-override trailer in final trailer block'
+# Review does not imply authorship. The workflow must attribute actual AI authors.
+# Asana linkage is an agent workflow check, not a hard hook requirement.
