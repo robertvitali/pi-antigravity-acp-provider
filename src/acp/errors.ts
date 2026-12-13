@@ -6,7 +6,8 @@ export type AntigravityAcpErrorCode =
 	| "spawn"
 	| "timeout"
 	| "process_exit"
-	| "invalid_input";
+	| "invalid_input"
+	| "version";
 
 export class AntigravityAcpError extends Error {
 	constructor(

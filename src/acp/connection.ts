@@ -32,6 +32,19 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	initializeTimeoutMs?: number;
 	operationTimeoutMs?: number;
 	maxFrameBytes?: number;
+	/** Exact agent name and version the handshake must report. When set, any
+	 * other identity (including a missing agentInfo) closes the process and
+	 * fails initialize() with code "version", before authentication or any
+	 * session; prompt, setModel and setMode are refused the same way. A present
+	 * option must be valid: an explicit undefined is rejected, never treated as
+	 * "no check". A drift detector for self-updating runtimes, not an integrity
+	 * control. */
+	expectedIdentity?: AntigravityExpectedIdentity;
+}
+
+export interface AntigravityExpectedIdentity {
+	name: string;
+	version: string;
 }
 
 export class AntigravityAcpConnection {
@@ -43,8 +56,23 @@ export class AntigravityAcpConnection {
 	private readonly processFailure: Promise<never>;
 	private handlers: AntigravityConnectionHandlers;
 	private closePromise?: Promise<void>;
+	private readonly expectedIdentity?: AntigravityExpectedIdentity;
 
 	constructor(options: AntigravityConnectionOptions) {
+		// Validate before spawning: an absent or empty expected value must never
+		// compare equal to an absent reported one.
+		// A present option (own or inherited, even undefined) is always validated,
+		// and each value is read exactly once so the stored copy is the checked one.
+		if ("expectedIdentity" in options) {
+			const expected: unknown = options.expectedIdentity;
+			const fields = expected !== null && typeof expected === "object" ? (expected as { name?: unknown; version?: unknown }) : {};
+			const name = fields.name;
+			const version = fields.version;
+			if (typeof name !== "string" || name.length === 0 || typeof version !== "string" || version.length === 0) {
+				throw new AntigravityAcpError("invalid_input", "Expected ACP identity needs a non-empty name and version");
+			}
+			this.expectedIdentity = Object.freeze({ name, version });
+		}
 		this.handlers = options.handlers ?? {};
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
 		this.process = new AntigravityProcess(options);
@@ -118,6 +146,12 @@ export class AntigravityAcpConnection {
 				`Unsupported ACP protocol version ${String(response.protocolVersion)}`,
 			);
 		}
+		const expected = this.expectedIdentity;
+		if (expected && (response.agentInfo?.name !== expected.name || response.agentInfo?.version !== expected.version)) {
+			await this.close();
+			// Fixed message: the reported value is untrusted and is not echoed.
+			throw new AntigravityAcpError("version", "ACP agent identity differs from the expected name and version");
+		}
 		return response;
 	}
 
@@ -184,6 +218,11 @@ export class AntigravityAcpConnection {
 	}
 
 	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
+		// Identity gate; see prompt() for why the re-check stays inline.
+		if (this.expectedIdentity) {
+			await this.initialize(signal);
+			if (signal?.aborted) throw abortError();
+		}
 		await this.withAbort(
 			this.withDeadline(
 				this.connection.unstable_setSessionModel({ sessionId, modelId }),
@@ -195,6 +234,11 @@ export class AntigravityAcpConnection {
 	}
 
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
+		// Identity gate; see prompt() for why the re-check stays inline.
+		if (this.expectedIdentity) {
+			await this.initialize(signal);
+			if (signal?.aborted) throw abortError();
+		}
 		await this.withAbort(
 			this.withDeadline(
 				this.connection.setSessionMode({ sessionId, modeId }),
@@ -207,6 +251,15 @@ export class AntigravityAcpConnection {
 
 	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
 		if (signal?.aborted) throw abortError();
+		// With an expected identity, a caller holding a session ID from elsewhere
+		// must not reach an unchecked process. The abort re-check must stay inline,
+		// in the same synchronous run as the request: behind another await, an
+		// abort could land after the check and before the request is built.
+		// Connections without the option never yield here.
+		if (this.expectedIdentity) {
+			await this.initialize(signal);
+			if (signal?.aborted) throw abortError();
+		}
 		const pending = this.connection.prompt(request);
 		if (!signal) return this.withDeadline(pending, 10 * 60_000, "session/prompt");
 

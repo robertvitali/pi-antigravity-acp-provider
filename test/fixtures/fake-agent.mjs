@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import http from "node:http";
 import readline from "node:readline";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -29,6 +30,8 @@ for await (const line of rl) {
 		continue;
 	}
 	const { id, method, params } = message;
+	// Optional request log so tests can prove which requests reached the agent.
+	if (process.env.FAKE_AGENT_RECORD && method !== undefined) appendFileSync(process.env.FAKE_AGENT_RECORD, `${method}\n`);
 	if (scenario === "boundary-wire" && ["initialize", "session/new", "session/load", "session/resume"].includes(method)) {
 		const valid = method === "initialize"
 			? params.clientCapabilities?.fs?.readTextFile === false && params.clientCapabilities?.fs?.writeTextFile === false && params.clientCapabilities?.terminal === false
@@ -62,7 +65,11 @@ for await (const line of rl) {
 			id,
 			result: {
 				protocolVersion: 1,
-				agentInfo: { name: "fake-gemini", version: "1.0.0" },
+				...(scenario === "identity-missing" ? {}
+					: scenario === "identity-null" ? { agentInfo: null }
+					: scenario === "identity-no-version" ? { agentInfo: { name: "Fake ACP Server" } }
+					: scenario === "identity-cli" ? { agentInfo: { name: "Fake ACP Server", version: "9.8.7" } }
+					: { agentInfo: { name: "fake-gemini", version: "1.0.0" } }),
 				authMethods: [
 					...(scenario === "business-first" ? [{ id: "oauth-business", name: "Log in with Google" }] : []),
 					{ id: scenario === "no-personal-oauth" ? "other" : "oauth-personal", name: "Log in with Google" },

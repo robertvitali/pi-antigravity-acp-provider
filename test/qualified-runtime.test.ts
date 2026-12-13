@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { qualifiedRuntime, installQualifiedRuntime, resolveQualifiedRuntime } from "../src/acp/setup.js";
+import { agyCliLaunch, qualifiedRuntime, installQualifiedRuntime, resolveQualifiedRuntime } from "../src/acp/setup.js";
 
 describe("qualified subscription runtime", () => {
  it("selects the verified Google release independently of upstream rolling manifests", () => {
@@ -14,6 +14,21 @@ describe("qualified subscription runtime", () => {
  });
  it("fails closed on unqualified platforms", () => {
   expect(() => qualifiedRuntime("linux-x86_64")).toThrow(/not qualified/);
+ });
+});
+
+describe("agy CLI launch", () => {
+ it("carries no version and is frozen", () => {
+  const launch = agyCliLaunch("darwin-aarch64");
+  expect(launch).toEqual({
+   command: "/opt/homebrew/bin/agy",
+   args: ["acp", "--disable-telemetry", "--include-default-customizations=false"],
+   agentName: "Antigravity ACP Server",
+  });
+  expect(Object.isFrozen(launch) && Object.isFrozen(launch.args)).toBe(true);
+ });
+ it("fails closed on other platforms", () => {
+  expect(() => agyCliLaunch("linux-x86_64")).toThrow("not supported");
  });
 });
 

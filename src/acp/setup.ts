@@ -116,6 +116,23 @@ export function resolveQualifiedRuntime(): AntigravityLaunch {
 	return { command: path.join(directory, release.binaryName), args: release.args, source: "managed" };
 }
 
+const AGY_CLI_LAUNCH: Readonly<{ command: string; args: readonly string[]; agentName: string }> = Object.freeze({
+	command: "/opt/homebrew/bin/agy",
+	args: Object.freeze(["acp", "--disable-telemetry", "--include-default-customizations=false"]),
+	agentName: "Antigravity ACP Server",
+});
+
+/** Launch shape of the self-updating Homebrew `agy` CLI in ACP mode, spawned
+ * directly (never through the history supervisor). It deliberately carries no
+ * version: no CLI version is qualified yet, so nothing here enables a route.
+ * A caller must pair it with AntigravityAcpConnection's expectedIdentity,
+ * taking the name from agentName and copying args. The fixed path is the
+ * standard Homebrew location on the only platform considered. */
+export function agyCliLaunch(key = platformKey()): typeof AGY_CLI_LAUNCH {
+	if (key !== "darwin-aarch64") throw new Error(`Antigravity CLI platform not supported: ${key}`);
+	return AGY_CLI_LAUNCH;
+}
+
 export function installQualifiedRuntime(onProgress?: (message: string) => void) {
 	return installRuntime(qualifiedRuntime(), onProgress, true);
 }
