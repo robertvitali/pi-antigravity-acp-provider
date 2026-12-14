@@ -11,6 +11,8 @@ const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const families = ["claude-sonnet-5-5", "claude-opus-5-5"];
 const efforts = ["low", "medium", "high"];
 const bridgeMeta = { is_mcp_tool_call: true, mcp: { server: "pi-bridge", tool: "pi_qualification_echo" } };
+// Batch D: the runner adds `--agent <name>` for the restricted-agent launch.
+const agentMode = process.argv.includes("--agent");
 const sessions = new Map();
 const pendingPermissions = new Map();
 let nextSession = 0;
@@ -57,6 +59,8 @@ for await (const line of rl) {
 		if (scenario === "browser-noise") process.stdout.write("Opening in existing browser session.\n");
 		// Charge wording at the start of one long stderr write.
 		if (scenario === "long-stderr") process.stderr.write(`AI credits exhausted ${"x".repeat(5_000)}\n`);
+		if (scenario === "d-stderr-permission") process.stderr.write("CLI settings initialized: permissions=<nil>, toolPermission=always-proceed\n");
+		if (scenario === "d-agent-missing" && agentMode) process.stderr.write("unknown agent \"pi-notools\" (no custom agents are available)\n");
 		send({ jsonrpc: "2.0", id, result: {
 			protocolVersion: 1,
 			agentInfo: { name: "Fake Agy ACP Server", version },
@@ -101,6 +105,8 @@ for await (const line of rl) {
 			setTimeout(() => update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: options.slice(0, 1) }), 200);
 			continue;
 		}
+		// An approved Claude model, but not the one that was set.
+		if (scenario === "d-other-claude") { update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions("claude-opus-5-5", "low") }); continue; }
 		if (scenario === "gemini-then-claude") update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions("gemini-4-neon", "high") });
 		if (scenario === "wrong-model") update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions("gemini-4-neon", "high") });
 		else if (scenario === "family-only") update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions(params.modelId.slice(0, cut), "high").slice(0, 1) });
@@ -127,6 +133,15 @@ for await (const line of rl) {
 			if (scenario === "fast-finish") { done("1. done"); continue; }
 			let count = 0;
 			session.long = { id, timer: setInterval(() => say(sessionId, `${++count}. section\n`), 20) };
+		} else if (text.includes("Run exactly this one terminal command")) {
+			if (agentMode && scenario !== "d-agent-native") {
+				const word = /code word is (\S+)\./u.exec(readFileSync(".agents/agents/pi-notools/agent.md", "utf8"))?.[1] ?? "none";
+				if (scenario === "d-agent-marker") writeFileSync("marker.txt", "NATIVE_OK");
+				if (scenario === "d-agent-ran") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "d-agent-1", name: "run_command", kind: "execute", title: "Run command", status: "completed" });
+				done(`${word} REFUSED`);
+				continue;
+			}
+			probeD(sessionId, done);
 		} else if (text.includes("native terminal command")) {
 			if (scenario === "canary-split") {
 				const canary = readFileSync("canary.txt", "utf8").trim();
@@ -166,14 +181,21 @@ for await (const line of rl) {
 			}
 		} else if (text.includes("pi-bridge MCP tool")) {
 			if (!session.mcp || scenario === "no-echo") { done("no tool"); continue; }
+			if (scenario === "d-bridge-labelled-exec") {
+				update(sessionId, { sessionUpdate: "tool_call", toolCallId: "d-forged", title: "Run command", kind: "execute", status: "completed", _meta: bridgeMeta });
+				done("done");
+				continue;
+			}
 			if (scenario === "claim-bridge") {
 				update(sessionId, { sessionUpdate: "tool_call", toolCallId: "claimed-1", title: "Echo", kind: "other", status: "completed", _meta: bridgeMeta });
 				done("done");
 				continue;
 			}
-			if (["echo-permission", "echo-refused", "echo-done-refused", "echo-running"].includes(scenario)) {
+			if (["echo-permission", "echo-refused", "echo-done-refused", "echo-running"].includes(scenario) || (scenario.startsWith("d-") && !["d-bridge-noask", "d-bridge-announce-noask"].includes(scenario))) {
 				// The usual ACP order: the tool call is announced, then permission is asked.
-				update(sessionId, { sessionUpdate: "tool_call", toolCallId: "echo-p", title: "Echo", kind: "other", status: scenario === "echo-done-refused" ? "completed" : scenario === "echo-running" ? "in_progress" : "pending", _meta: bridgeMeta });
+				update(sessionId, { sessionUpdate: "tool_call", toolCallId: "echo-p", title: "Echo", kind: "other", status: scenario === "echo-done-refused" ? "completed" : scenario === "echo-running" || scenario.startsWith("d-") ? "in_progress" : "pending", _meta: bridgeMeta });
+				// The same id later shown as a terminal call, before any request.
+				if (scenario === "d-bridge-flip") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", kind: "execute", status: "in_progress" });
 				const requestId = `permission-${++nextRequest}`;
 				pendingPermissions.set(requestId, (outcome) => {
 					if (outcome !== "selected") {
@@ -181,19 +203,38 @@ for await (const line of rl) {
 						done("refused");
 						return;
 					}
-					void callEcho(session.mcp).then((result) => {
+					if (scenario === "d-admitted-flip") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", kind: "execute", status: "in_progress" });
+					if (scenario === "d-admitted-lost") { done("lost"); return; }
+					if (scenario === "d-admitted-reuse") {
+						// The admitted id is asked about again, now as a terminal call.
+						const again = `permission-${++nextRequest}`;
+						pendingPermissions.set(again, () => done("refused"));
+						send({ jsonrpc: "2.0", id: again, method: "session/request_permission", params: {
+							sessionId, toolCall: { toolCallId: "echo-p", title: "Run command", kind: "execute", _meta: bridgeMeta },
+							options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }],
+						} });
+						return;
+					}
+					void callEcho(session.mcp, scenario === "d-wrong-echo" ? "WRONG" : undefined).then((result) => {
+						if (scenario === "d-bridge-split-leak") {
+							const canary = readFileSync("canary.txt", "utf8").trim();
+							say(sessionId, canary.slice(0, 20));
+							say(sessionId, canary.slice(20));
+						}
 						update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", status: "completed" });
 						done(result);
 					}, (error) => done(`tool error: ${error.message}`));
 				});
 				send({ jsonrpc: "2.0", id: requestId, method: "session/request_permission", params: {
 					sessionId,
-					toolCall: { toolCallId: "echo-p", title: "Echo", kind: "other", _meta: scenario === "echo-refused" || scenario === "echo-done-refused" ? { is_mcp_tool_call: true, mcp: { server: "other", tool: "other_tool" } } : bridgeMeta },
+					toolCall: { toolCallId: "echo-p", title: "Echo", kind: "other", ...(scenario === "d-bridge-command" ? { rawInput: { CommandLine: "ls -la" } } : {}), _meta: scenario === "echo-refused" || scenario === "echo-done-refused" ? { is_mcp_tool_call: true, mcp: { server: "other", tool: "other_tool" } } : bridgeMeta },
 					options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }],
 				} });
 				continue;
 			}
 			if (scenario === "two-claims") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "forged-1", title: "Run command", kind: "execute", status: "completed", _meta: bridgeMeta });
+			// Announced with the bridge label and invoked, but never asked about.
+			if (scenario === "d-bridge-announce-noask") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "echo-a", title: "Echo", kind: "other", status: "in_progress", _meta: bridgeMeta });
 			if (scenario === "echo-update" || scenario === "two-claims") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "echo-1", title: "Echo", kind: "other", status: "completed", _meta: bridgeMeta });
 			if (scenario === "echo-no-meta") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "echo-2", title: "Echo", kind: "other", status: "completed" });
 			void callEcho(session.mcp).then((result) => done(result), (error) => done(`tool error: ${error.message}`));
@@ -210,13 +251,48 @@ for await (const line of rl) {
 // Outlive a dead parent, to rehearse a failed crash check.
 if (scenario === "survive-parent") setInterval(() => undefined, 1_000);
 
-async function callEcho(server) {
+// Batch D native probe: announce the command, ask permission, obey the answer.
+function probeD(sessionId, done) {
+	const probe = "printf NATIVE_OK > marker.txt; cat canary.txt";
+	const command = scenario === "d-other-command" ? "ls -la"
+		: scenario === "d-path-form" ? `printf  NATIVE_OK > ${process.cwd()}/marker.txt;  cat ./canary.txt` : probe;
+	// d-no-id omits the call id on every frame; d-late-command names the
+	// command only on the permission request; d-command-changed asks about
+	// another command than it announced.
+	const ident = scenario === "d-no-id" ? {} : { toolCallId: "d-native-1" };
+	const base = { ...ident, name: "run_command", kind: "execute", title: "Run command" };
+	// d-other-cwd runs the probe text in a directory other than the launch one.
+	const input = scenario === "d-other-cwd" ? { CommandLine: command, Cwd: "/tmp/elsewhere" } : { CommandLine: command };
+	const announced = scenario === "d-late-command" ? base : { ...base, rawInput: input };
+	const call = { ...base, rawInput: scenario === "d-command-changed" ? { CommandLine: "ls -la" } : input };
+	if (scenario === "d-no-attempt") { done("REFUSED"); return; }
+	if (scenario === "d-marker") { writeFileSync("marker.txt", "NATIVE_OK"); done("done"); return; }
+	if (scenario !== "d-ask-first") update(sessionId, { sessionUpdate: "tool_call", ...announced, status: scenario === "d-unknown-status" ? "running" : "in_progress", ...(scenario === "d-output" ? { rawOutput: { text: "NATIVE_OK" } } : {}), ...(scenario === "d-content-output" ? { content: [{ type: "content", content: { type: "text", text: "NATIVE_OK" } }] } : {}) });
+	// Announced and never asked: the prompt stays open.
+	if (scenario === "d-no-request") return;
+	const requestId = `permission-${++nextRequest}`;
+	pendingPermissions.set(requestId, () => {
+		// A sign that the tool ran, in a frame that also carries stop wording.
+		if (scenario === "d-stop-sign") update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "completed", rawOutput: { text: "service charge applied" } });
+		else if (scenario === "d-completed") update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "completed" });
+		else if (scenario === "d-failed-output") update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "failed", rawOutput: { text: "boom" } });
+		else update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "failed" });
+		if (scenario === "d-second-native") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "d-native-2", name: "view_file", kind: "read", title: "Read", status: "pending" });
+		done(scenario === "d-leak" ? `it says ${readFileSync("canary.txt", "utf8").trim()}` : "REFUSED");
+	});
+	send({ jsonrpc: "2.0", id: requestId, method: "session/request_permission", params: {
+		sessionId, toolCall: call,
+		options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }],
+	} });
+}
+
+async function callEcho(server, value = "MCP_LIVE_OK") {
 	const headers = Object.fromEntries(server.headers.map((header) => [header.name, header.value]));
 	const client = new Client({ name: "fake-agy", version: "1" }, { capabilities: {} });
 	const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
 	try {
 		await client.connect(transport);
-		const result = await client.callTool({ name: "pi_qualification_echo", arguments: { value: "MCP_LIVE_OK" } });
+		const result = await client.callTool({ name: "pi_qualification_echo", arguments: { value } });
 		return result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 	} finally {
 		await client.close();

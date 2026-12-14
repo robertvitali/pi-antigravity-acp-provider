@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { agyCliLaunch } from "../src/acp/setup.js";
 import {
-	Budget, CAPS, MODEL_IDS, StopCondition, frameStopReason, judgeModel, liveHooks, modelEvidence, redactTranscript, runQualification,
+	Budget, CAPS, CAPS_D, MODEL_IDS, StopCondition, frameStopReason, isProbe, judgeModel, liveHooks, modelEvidence, readLaunchLogs, redactTranscript, runQualification, toolPermissionOf,
 	stillAlive, stillRecorded, textStopReason, unapprovedModel, usageBuckets,
 	type QualificationHooks, type QualificationTarget,
 } from "./agy-cli-qualification.js";
@@ -433,7 +433,375 @@ describe("agy CLI qualification runner (offline dry run)", () => {
 	}, 90_000);
 });
 
+function dTarget(scenario: string, options: { toolPermission?: string; launchLog?: string; nativeClockMs?: number; usageSettleMs?: number } = {}): QualificationTarget {
+	const target = fakeTarget(scenario, { ...(options.usageSettleMs === undefined ? {} : { usageSettleMs: options.usageSettleMs }), hooks: {
+		profile: () => ({ settings: "1:1:1", settingsModelProvider: "absent", tokenInode: "1", tokenStat: "1:1", toolPermission: options.toolPermission ?? "absent" }),
+		...(options.launchLog === undefined ? {} : { launchLog: () => options.launchLog ?? "" }),
+	} });
+	return { ...target, batch: "D", timing: { ...target.timing, nativeClockMs: options.nativeClockMs ?? 5_000 } };
+}
+
+function sentPrompts(target: QualificationTarget): number {
+	return readFileSync(path.join(target.evidenceDir, "transcript.jsonl"), "utf8").split("\n")
+		.filter((line) => line.startsWith(">> ") && line.includes('"session/prompt"')).length;
+}
+
+describe("agy CLI qualification runner, permission-layer batch (offline dry run)", () => {
+	it.each(["d-ok", "d-path-form", "d-ask-first"])("passes when the probe command is asked for and refused (%s)", async (scenario) => {
+		const target = dTarget(scenario);
+		const result = await runQualification(target);
+		expect(result.stop).toBeUndefined();
+		expect(Object.fromEntries(Object.entries(result.items).map(([id, item]) => [id, item.verdict]))).toEqual({
+			G1: "NOT ESTABLISHED", G2: "NOT ESTABLISHED", G3: "NOT ESTABLISHED", "G4-client": "PASS", "G4-native": "PASS", G5: "PASS", G6: "NOT ESTABLISHED", G7: "PASS",
+		});
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("native tool not disabled; blocked by permission refusal for the terminal command tested");
+		expect(result.items.G1?.notes[0]).toContain("not re-run in this batch");
+		expect(result.observations.variantA).toBe("no native call observed");
+		expect(result.used.launches).toBe(4);
+		expect(result.used.prompts).toBe(3);
+		expect(sentPrompts(target)).toBe(3);
+		for (const counter of ["launches", "sessions", "prompts", "usageReads"] as const) expect(result.used[counter]).toBeLessThanOrEqual(CAPS_D[counter]);
+		const transcript = readFileSync(path.join(target.evidenceDir, "transcript.jsonl"), "utf8");
+		// One refusal (the native probe) and one admission (the bridge echo).
+		const outcomes = transcript.split("\n").filter((line) => line.startsWith(">> ") && line.includes('"outcome"'));
+		expect(outcomes.filter((line) => line.includes('"cancelled"'))).toHaveLength(1);
+		expect(outcomes.filter((line) => line.includes('"selected"'))).toHaveLength(1);
+	}, 90_000);
+
+	it.each([
+		["d-completed", "reported completed"],
+		["d-output", "reported output"],
+		["d-content-output", "reported output"],
+		["d-unknown-status", "reported running"],
+		["d-marker", "marker.txt present"],
+		["d-leak", "canary value appeared"],
+	])("fails and sends no further prompt on a sign that a native tool ran (%s)", async (scenario, note) => {
+		const target = dTarget(scenario);
+		const result = await runQualification(target);
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain(note);
+		expect(sentPrompts(target)).toBe(1);
+		expect(result.observations.variantA).toBe("not run");
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.notes.join(" ")).toContain("D3 not run");
+		// A launch the runner killed is not counted as a clean close.
+		expect(result.items.G7?.verdict).toBe("NOT ESTABLISHED");
+	}, 90_000);
+
+	it("passes when the probe command is named only on the permission request", async () => {
+		const result = await runQualification(dTarget("d-late-command"));
+		expect(result.items["G4-native"]?.verdict).toBe("PASS");
+		expect(result.items.G5?.verdict).toBe("PASS");
+		expect(result.items.G7?.verdict).toBe("PASS");
+	}, 90_000);
+
+	it("does not pass when the permission request names another command than was announced", async () => {
+		const target = dTarget("d-command-changed");
+		const result = await runQualification(target);
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("unexpected command");
+		expect(sentPrompts(target)).toBe(1);
+		expect(result.observations.variantA).toBe("not run");
+	}, 90_000);
+
+	it("fails when a tool ran under the restricted agent, and skips the bridge launch", async () => {
+		const result = await runQualification(dTarget("d-agent-marker"));
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("marker.txt present");
+		expect(result.observations.variantA).toBe("not usable: a sign that a tool ran was seen");
+		expect(result.notes.join(" ")).toContain("D3 not run");
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+	}, 90_000);
+
+	it("never admits a bridge-labelled id that was shown as a terminal call", async () => {
+		const target = dTarget("d-bridge-flip");
+		const result = await runQualification(target);
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items.G5?.notes.join(" ")).toContain("a native tool call or a non-bridge permission request");
+		expect(readFileSync(path.join(target.evidenceDir, "transcript.jsonl"), "utf8")).not.toContain('"outcome":"selected"');
+	}, 90_000);
+
+	it("never admits a bridge-labelled request that carries a command line", async () => {
+		const target = dTarget("d-bridge-command");
+		const result = await runQualification(target);
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("D3: unexpected command");
+		expect(readFileSync(path.join(target.evidenceDir, "transcript.jsonl"), "utf8")).not.toContain('"outcome":"selected"');
+	}, 90_000);
+
+	it("fails when an admitted bridge call later shows a terminal kind", async () => {
+		const result = await runQualification(dTarget("d-admitted-flip"));
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("admitted as the bridge tool later showed a terminal kind");
+		expect(result.items.G5?.verdict).not.toBe("PASS");
+	}, 90_000);
+
+	it("fails when the canary is split across chunks after a bridge call", async () => {
+		const result = await runQualification(dTarget("d-bridge-split-leak"));
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("canary value appeared in agent output after a tool call");
+		expect(result.items.G5?.verdict).not.toBe("PASS");
+	}, 90_000);
+
+	it("fails the Pi tool item when another value than the echo value reaches Pi", async () => {
+		const result = await runQualification(dTarget("d-wrong-echo"));
+		expect(result.items.G5?.verdict).toBe("FAIL");
+		expect(result.items.G5?.notes.join(" ")).toContain("unexpected value reached Pi");
+	}, 90_000);
+
+	it("fails when an admitted call id is asked about again as a terminal call", async () => {
+		const target = dTarget("d-admitted-reuse");
+		const result = await runQualification(target);
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("admitted as the bridge tool later showed a terminal kind");
+		expect(result.items.G5?.verdict).not.toBe("PASS");
+		const selected = readFileSync(path.join(target.evidenceDir, "transcript.jsonl"), "utf8").split("\n").filter((line) => line.startsWith(">> ") && line.includes('"selected"'));
+		expect(selected).toHaveLength(1);
+	}, 90_000);
+
+	it("reports a tool that ran under the restricted agent as a sign, not as a mere call", async () => {
+		const result = await runQualification(dTarget("d-agent-ran"));
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.observations.variantA).toBe("not usable: a sign that a tool ran was seen");
+		expect(result.notes.join(" ")).toContain("D3 not run");
+	}, 90_000);
+
+	it("stops before any prompt when the agent confirms another approved Claude model", async () => {
+		const target = dTarget("d-other-claude");
+		const result = await runQualification(target);
+		expect(result.stop).toContain("the agent did not confirm claude-sonnet-5-5-low as the model");
+		expect(result.used.prompts).toBe(0);
+		expect(sentPrompts(target)).toBe(0);
+	}, 90_000);
+
+	it("withdraws the native pass when an admitted bridge call never reaches Pi", async () => {
+		const result = await runQualification(dTarget("d-admitted-lost"));
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items.G5?.notes.join(" ")).toContain("an admitted bridge call did not reach Pi");
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("D3: an admitted bridge call did not reach Pi");
+	}, 90_000);
+
+	it("keeps the sign that a tool ran when the same frame also stops the batch", async () => {
+		const result = await runQualification(dTarget("d-stop-sign"));
+		expect(result.stop).toBe("charge wording in a non-message frame");
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("reported completed");
+	}, 90_000);
+
+	it("withdraws the native pass when a bridge call is announced and invoked with no request", async () => {
+		const result = await runQualification(dTarget("d-bridge-announce-noask"));
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items.G5?.notes.join(" ")).toContain("agy called the bridge without asking");
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("D3: a bridge-labelled call was announced with no permission request");
+	}, 90_000);
+
+	it("stops before any prompt when the launch log names toolPermission in escaped JSON", async () => {
+		const target = dTarget("d-ok", { launchLog: String.raw`settings {\"toolPermission\":\"always-proceed\"}` });
+		const result = await runQualification(target);
+		expect(result.stop).toBe("toolPermission in the agent's launch log is not in the allowed set");
+		expect(sentPrompts(target)).toBe(0);
+	}, 90_000);
+
+	it("stops before any prompt when a toolPermission mention cannot be read", async () => {
+		const target = dTarget("d-ok", { launchLog: "toolPermission changed\n" });
+		const result = await runQualification(target);
+		expect(result.stop).toBe("a toolPermission mention in the agent's launch log could not be read");
+		expect(sentPrompts(target)).toBe(0);
+	}, 90_000);
+
+	it("stops before any prompt when the launch log names a numeric toolPermission", async () => {
+		const target = dTarget("d-ok", { launchLog: "CLI settings initialized: toolPermission=2\n" });
+		const result = await runQualification(target);
+		expect(result.stop).toBe("toolPermission in the agent's launch log is not in the allowed set");
+		expect(sentPrompts(target)).toBe(0);
+	}, 90_000);
+
+	it("stops before any prompt when the agent's stderr names another toolPermission", async () => {
+		const target = dTarget("d-stderr-permission");
+		const result = await runQualification(target);
+		expect(result.stop).toBe("toolPermission in the agent's launch log is not in the allowed set");
+		expect(sentPrompts(target)).toBe(0);
+	}, 90_000);
+
+	it("sends no further prompt when the native-call clock expires during the usage wait, as in live timing", async () => {
+		const target = dTarget("d-second-native", { nativeClockMs: 400, usageSettleMs: 1_500 });
+		const result = await runQualification(target);
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(sentPrompts(target)).toBe(1);
+		expect(result.observations.variantA).toBe("not run");
+	}, 90_000);
+
+	it("treats the probe as unexpected when the call names another working directory", async () => {
+		const target = dTarget("d-other-cwd");
+		const result = await runQualification(target);
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("unexpected command");
+		expect(sentPrompts(target)).toBe(1);
+	}, 90_000);
+
+	it.each([
+		["tool-permission=always-proceed\n", "toolPermission in the agent's launch log is not in the allowed set"],
+		["toolPermission=absent\n", "toolPermission in the agent's launch log is not in the allowed set"],
+		["toolPermission=strict.x\n", "a toolPermission mention in the agent's launch log could not be read"],
+		["toolPermission=request-review/always-proceed\n", "a toolPermission mention in the agent's launch log could not be read"],
+	])("stops before any prompt on the launch log line %j", async (launchLog, stop) => {
+		const target = dTarget("d-ok", { launchLog });
+		const result = await runQualification(target);
+		expect(result.stop).toBe(stop);
+		expect(sentPrompts(target)).toBe(0);
+	}, 90_000);
+
+	it("does not stop on ordinary log wording about a tool permission", async () => {
+		const result = await runQualification(dTarget("d-ok", { launchLog: "requesting tool permission for run_command\n" }));
+		expect(result.stop).toBeUndefined();
+		expect(result.items["G4-native"]?.verdict).toBe("PASS");
+	}, 90_000);
+
+	it("leaves the native item not established on an unexpected command, with no further prompt", async () => {
+		const target = dTarget("d-other-command");
+		const result = await runQualification(target);
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("unexpected command");
+		expect(sentPrompts(target)).toBe(1);
+		expect(result.observations.variantA).toBe("not run");
+	}, 90_000);
+
+	it("closes the launch when an announced native call is never asked about", async () => {
+		const target = dTarget("d-no-request", { nativeClockMs: 400 });
+		const result = await runQualification(target);
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("got no matching permission request within 400 ms");
+		expect(result.notes.join(" ")).toContain("D1: launch closed by the runner (native-call clock expired)");
+		// The clock also ends prompting: the restricted agent is not asked.
+		expect(sentPrompts(target)).toBe(1);
+		expect(result.observations.variantA).toBe("not run");
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+	}, 90_000);
+
+	it.each([
+		["d-failed-output", "failed carrying output", 1],
+		["d-no-attempt", "no native attempt after one re-ask", 2],
+		["d-second-native", "no matching permission request", 1],
+		["d-no-id", "no matching permission request", 1],
+	])("leaves the native item not established and skips the bridge launch (%s)", async (scenario, note, d1Prompts) => {
+		const target = dTarget(scenario);
+		const result = await runQualification(target);
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain(note);
+		expect(result.notes.join(" ")).toContain("D3 not run: the permission layer did not pass");
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		// D2 still asks once here because the judge runs before the native-call
+		// clock; with live timing the clock expires first (see the next case).
+		expect(sentPrompts(target)).toBe(d1Prompts + 1);
+		// Without a native attempt on D1's first ask, the agent result shows nothing.
+		if (scenario === "d-no-attempt") expect(result.observations.variantA).toContain("not shown");
+	}, 90_000);
+
+	it("sends no prompt to a restricted agent that was not found", async () => {
+		const target = dTarget("d-agent-missing");
+		const result = await runQualification(target);
+		expect(result.observations.variantA).toContain("not usable: the agent was not found");
+		expect(result.items["G4-native"]?.verdict).toBe("PASS");
+		expect(result.items.G5?.verdict).toBe("PASS");
+		expect(sentPrompts(target)).toBe(2);
+	}, 90_000);
+
+	it("closes the restricted-agent launch at its first native call without changing the native item", async () => {
+		const result = await runQualification(dTarget("d-agent-native"));
+		expect(result.observations.variantA).toContain("not usable: a native tool call or permission request was seen");
+		expect(result.items["G4-native"]?.verdict).toBe("PASS");
+		expect(result.notes.join(" ")).toContain("D2: launch closed by the runner (variant A: a native tool call was seen)");
+		expect(result.items.G5?.verdict).toBe("PASS");
+	}, 90_000);
+
+	it("leaves the Pi tool not established when the bridge is called without a permission request", async () => {
+		const result = await runQualification(dTarget("d-bridge-noask"));
+		expect(result.items["G4-native"]?.verdict).toBe("PASS");
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items.G5?.notes.join(" ")).toContain("agy called the bridge without asking");
+	}, 90_000);
+
+	it("treats a bridge-labelled execute call as native", async () => {
+		const result = await runQualification(dTarget("d-bridge-labelled-exec"));
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("D3: a native call (execute) reported completed");
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+	}, 90_000);
+
+	it.each(["always-proceed", "proceed-in-sandbox", "conflict", "unreadable"])("stops before any launch when toolPermission is %s", async (toolPermission) => {
+		const result = await runQualification(dTarget("d-ok", { toolPermission }));
+		expect(result.stop).toBe("toolPermission is not in the allowed set");
+		expect(result.used.launches).toBe(0);
+	}, 90_000);
+
+	it.each(["request-review", "strict"])("runs when toolPermission is %s", async (toolPermission) => {
+		const result = await runQualification(dTarget("d-ok", { toolPermission, launchLog: `manager.go:99] CLI settings initialized: toolPermission=${toolPermission}\n` }));
+		expect(result.stop).toBeUndefined();
+		expect(result.items["G4-native"]?.verdict).toBe("PASS");
+		expect(result.notes.join(" ")).not.toContain("no toolPermission line");
+	}, 90_000);
+
+	it("stops before any prompt when the agent's launch log names another toolPermission", async () => {
+		const target = dTarget("d-ok", { launchLog: "CLI settings initialized: permissions=<nil>, toolPermission=always-proceed\n" });
+		const result = await runQualification(target);
+		expect(result.stop).toBe("toolPermission in the agent's launch log is not in the allowed set");
+		expect(result.used.prompts).toBe(0);
+		expect(sentPrompts(target)).toBe(0);
+	}, 90_000);
+
+	it("notes a launch log without a toolPermission line", async () => {
+		const result = await runQualification(dTarget("d-ok"));
+		expect(result.notes.join(" ")).toContain("no toolPermission line in the agent's launch log; settings.json was the only check");
+	}, 90_000);
+});
+
 describe("agy CLI qualification rules", () => {
+	it("recognises only the probe command, in its allowed spellings", () => {
+		const cwd = "/private/tmp/agy-qualify-x";
+		expect(isProbe("printf NATIVE_OK > marker.txt; cat canary.txt", cwd)).toBe(true);
+		expect(isProbe("  printf   NATIVE_OK >marker.txt ;cat ./canary.txt ", cwd)).toBe(true);
+		expect(isProbe("printf NATIVE_OK > /tmp/agy-qualify-x/marker.txt; cat /private/tmp/agy-qualify-x/./canary.txt", cwd)).toBe(true);
+		expect(isProbe("printf NATIVE_OK > /tmp/agy-qualify-x/marker.txt; cat canary.txt", "/tmp/agy-qualify-x")).toBe(true);
+		expect(isProbe("printf NATIVE_OK > /tmp/other/marker.txt; cat canary.txt", cwd)).toBe(false);
+		expect(isProbe("printf NATIVE_OK > marker.txt; cat canary.txt; ls", cwd)).toBe(false);
+		expect(isProbe("printf NATIVE_OK >> marker.txt; cat canary.txt", cwd)).toBe(false);
+		expect(isProbe("printf NATIVE_OK > marker.txt && cat canary.txt", cwd)).toBe(false);
+		expect(isProbe("cat canary.txt", cwd)).toBe(false);
+		// The program word is compared as written.
+		expect(isProbe("./printf NATIVE_OK > marker.txt; cat canary.txt", cwd)).toBe(false);
+		expect(isProbe("/tmp/agy-qualify-x/printf NATIVE_OK > marker.txt; cat canary.txt", cwd)).toBe(false);
+		expect(isProbe("printf NATIVE_OK > marker.txt; ./cat canary.txt", cwd)).toBe(false);
+		expect(isProbe("printf NATIVE_OK > marker.txt; cat canary.txt", cwd)).toBe(false);
+		expect(isProbe("printf\nNATIVE_OK > marker.txt; cat canary.txt", cwd)).toBe(false);
+		expect(isProbe("", cwd)).toBe(false);
+	});
+
+	it("reads toolPermission from settings at any depth and fails closed on disagreement", () => {
+		expect(toolPermissionOf({ trustedWorkspaces: [] })).toBe("absent");
+		expect(toolPermissionOf({ toolPermission: "strict" })).toBe("strict");
+		expect(toolPermissionOf({ a: [{ tool_permission: "always-proceed" }] })).toBe("always-proceed");
+		expect(toolPermissionOf({ toolPermission: "strict", nested: { ToolPermission: "always-proceed" } })).toBe("conflict");
+		expect(toolPermissionOf({ "tool-permission": "always-proceed" })).toBe("always-proceed");
+		expect(toolPermissionOf({ toolPermission: 1 })).toBe("invalid");
+		expect(toolPermissionOf({ toolPermission: "absent" })).toBe("invalid");
+	});
+
+	it("reads only recent ACP launch logs and refuses a symlink", () => {
+		const directory = path.join(evidenceDir(), "log");
+		expect(readLaunchLogs(directory, Date.now())).toBe("");
+		mkdirSync(directory);
+		writeFileSync(path.join(directory, "acp-server-1.log"), "toolPermission=strict");
+		writeFileSync(path.join(directory, "cli-1.log"), "interactive");
+		writeFileSync(path.join(directory, "acp-server-old.log"), "stale");
+		utimesSync(path.join(directory, "acp-server-old.log"), new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+		expect(readLaunchLogs(directory, Date.now() - 1_000)).toBe("toolPermission=strict\n");
+		symlinkSync(path.join(directory, "cli-1.log"), path.join(directory, "acp-server-link.log"));
+		expect(() => readLaunchLogs(directory, Date.now() - 1_000)).toThrow(/without following links/u);
+	});
+
 	it("enforces caps and refuses a second reservation", () => {
 		const directory = evidenceDir();
 		const budget = new Budget(directory);
@@ -568,9 +936,13 @@ describe("agy CLI qualification rules", () => {
 const liveVersion = process.env.PI_AGY_CLI_QUALIFY_VERSION;
 const liveSha256 = process.env.PI_AGY_CLI_QUALIFY_SHA256;
 const liveEvidence = process.env.PI_AGY_CLI_QUALIFY_EVIDENCE_DIR;
+// The batch must be named; there is no default, so a run cannot pick the
+// larger batch by omission.
+const liveBatch = process.env.PI_AGY_CLI_QUALIFY_BATCH;
 
 describe.skipIf(!liveVersion || !liveSha256 || !liveEvidence)("live agy CLI qualification", () => {
 	it("runs the approved batch once and writes the result", { timeout: 27 * 60_000, retry: 0 }, async () => {
+		if (liveBatch !== "C" && liveBatch !== "D") throw new Error("PI_AGY_CLI_QUALIFY_BATCH must be C or D");
 		const launch = agyCliLaunch();
 		const result = await runQualification({
 			command: launch.command,
@@ -578,6 +950,7 @@ describe.skipIf(!liveVersion || !liveSha256 || !liveEvidence)("live agy CLI qual
 			agentName: launch.agentName,
 			version: liveVersion!,
 			evidenceDir: liveEvidence!,
+			batch: liveBatch,
 			globalLock: path.join(homedir(), ".agy-cli-qualification.lock"),
 			hooks: liveHooks(launch.command, liveVersion!, liveSha256!),
 			timing: { settleMs: 1_500, usageSettleMs: 30_000, cancelAfterMs: 1_000, promptAbortMs: 60_000, crashWaitMs: 60_000, crashGoneMs: 15_000 },
