@@ -9,6 +9,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { types } from "node:util";
 import { Value } from "typebox/value";
 
 import { AntigravityAcpError } from "../acp/errors.js";
@@ -168,13 +169,24 @@ function projectTools(tools: readonly Tool[], omissions: string[]): BridgeTool[]
 			omissions.push(`${tool.name}: duplicate or invalid projected name`);
 			continue;
 		}
-		const inputSchema = sanitizeSchema(tool.parameters);
-		if (
-			!inputSchema ||
-			inputSchema.type !== "object" ||
-			JSON.stringify(inputSchema).length > SCHEMA_LIMIT
-		) {
-			omissions.push(`${tool.name}: schema must be a supported, bounded object`);
+		let projected: SanitizedSchema;
+		try {
+			projected = sanitizeSchema(tool.parameters, 0, {
+				work: MAX_SCHEMA_WORK,
+				chars: SCHEMA_LIMIT,
+				ancestors: new WeakSet(),
+			});
+		} catch (error) {
+			// Budget exhaustion aborts the walk at once; anything else (for example a Proxy trap that
+			// throws during reflection) fails only this tool closed so the others still project.
+			projected = { reason: error instanceof SchemaBudgetExceeded ? "too_large" : "unsupported_keyword" };
+		}
+		let reason: SchemaOmissionReason | undefined = "reason" in projected ? projected.reason : undefined;
+		const inputSchema: Record<string, unknown> = "schema" in projected ? projected.schema : {};
+		if (!reason && inputSchema.type !== "object") reason = "not_object";
+		if (!reason && JSON.stringify(inputSchema).length > SCHEMA_LIMIT) reason = "too_large";
+		if (reason) {
+			omissions.push(`${tool.name}: schema omitted (${reason})`);
 			continue;
 		}
 		names.add(mcpName);
@@ -189,58 +201,240 @@ function projectTools(tools: readonly Tool[], omissions: string[]): BridgeTool[]
 	return output;
 }
 
-function sanitizeSchema(value: unknown, depth = 0): Record<string, unknown> | undefined {
-	if (depth > 16 || !value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const source = value as Record<string, unknown>;
+type SchemaOmissionReason =
+	| "unsupported_keyword"
+	| "invalid_keyword_value"
+	| "unsafe_property_name"
+	| "too_deep"
+	| "cyclic_schema"
+	| "not_object"
+	| "too_large";
+
+type SanitizedSchema = { schema: Record<string, unknown> } | { reason: SchemaOmissionReason };
+
+/**
+ * Per-tool projection budget. Depth alone does not bound work: an acyclic schema that reuses one
+ * sub-object under several keys is re-walked once per path, so fan-out 4 at depth 16 means 4^16
+ * visits. `work` counts schema visits plus every own key and array element inspected; `chars` is a
+ * running lower bound on the projected JSON length. Exhausting either aborts the walk (too_large)
+ * before the tree is fully built. `ancestors` holds the schemas on the current path so a cycle is
+ * rejected (cyclic_schema) on first re-entry while legitimately shared, acyclic subschemas still
+ * project.
+ */
+interface ProjectionBudget {
+	work: number;
+	chars: number;
+	readonly ancestors: WeakSet<object>;
+}
+
+class SchemaBudgetExceeded extends Error {}
+
+const MAX_SCHEMA_WORK = 100_000;
+const MAX_SCHEMA_DEPTH = 16;
+
+function spend(budget: ProjectionBudget, work: number, chars = 0): void {
+	budget.work -= work;
+	budget.chars -= chars;
+	if (budget.work < 0 || budget.chars < 0) throw new SchemaBudgetExceeded();
+}
+
+/** Lower bound on the JSON length of a scalar (escaping only makes the real text longer). */
+function scalarChars(value: null | string | number | boolean): number {
+	return typeof value === "string" ? value.length + 2 : String(value).length;
+}
+
+/**
+ * Snapshots an ordinary array so validation and output see the same elements. Proxies, subclasses,
+ * own symbols (such as a custom iterator), index accessors and holes are rejected; `length` is read
+ * once from its data descriptor and charged before any element is copied by index, so neither an
+ * iterator nor a changing length can extend the walk.
+ */
+function snapshotArray(value: unknown, budget: ProjectionBudget): unknown[] | SchemaOmissionReason {
+	if (types.isProxy(value)) return "unsupported_keyword";
+	if (!Array.isArray(value)) return "invalid_keyword_value";
+	if (Object.getPrototypeOf(value) !== Array.prototype) return "unsupported_keyword";
+	if (Object.getOwnPropertySymbols(value).length > 0) return "unsupported_keyword";
+	const length: unknown = Object.getOwnPropertyDescriptor(value, "length")?.value;
+	if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) return "unsupported_keyword";
+	spend(budget, length);
+	const copy: unknown[] = [];
+	for (let index = 0; index < length; index += 1) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+		if (!descriptor) return "invalid_keyword_value";
+		if (!("value" in descriptor)) return "unsupported_keyword";
+		copy.push(descriptor.value);
+	}
+	return copy;
+}
+// Annotations that carry no validation semantics may be dropped. Any other keyword outside the
+// supported subset fails the whole tool closed: dropping it would advertise a wider schema than
+// the original one enforced by Value.Check at call time.
+const ANNOTATION_KEYS = new Set(["$schema", "$id", "$comment", "examples", "deprecated", "readOnly", "writeOnly"]);
+// Descriptive metadata whose `undefined` value (e.g. from spread options) is treated as absent.
+const METADATA_KEYS = new Set([...ANNOTATION_KEYS, "title", "description", "default"]);
+const STRING_KEYS = new Set(["title", "description", "format", "pattern"]);
+const NUMBER_KEYS = new Set(["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]);
+const COUNT_KEYS = new Set(["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]);
+const JSON_TYPES = new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
+// TypeBox hidden keys known to carry no validation semantics beyond the JSON keywords beside them.
+// Any other `~` key (refinements, codecs, validator hooks) fails closed.
+const HIDDEN_KEYS = new Set(["~kind", "~optional", "~readonly", "~immutable", "~unsafe"]);
+const KNOWN_KINDS = new Set([
+	"Object",
+	"Array",
+	"String",
+	"Number",
+	"Integer",
+	"Boolean",
+	"Null",
+	"Literal",
+	"Union",
+	"Intersect",
+	"Enum",
+	"Unknown",
+	"Any",
+]);
+
+/**
+ * Returns every own data property of a plain object, or undefined when the object carries
+ * semantics that Object.entries would hide: a custom prototype (class-based validators),
+ * symbol keys, or accessors. Non-enumerable string keys are included because TypeBox stores
+ * hidden metadata (and Value.Check may read keywords) that way.
+ */
+function plainEntries(value: object, budget: ProjectionBudget): Array<[string, unknown]> | undefined {
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return undefined;
+	if (Object.getOwnPropertySymbols(value).length > 0) return undefined;
+	const names = Object.getOwnPropertyNames(value);
+	spend(budget, names.length);
+	const entries: Array<[string, unknown]> = [];
+	for (const key of names) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (!descriptor || !("value" in descriptor)) return undefined;
+		entries.push([key, descriptor.value]);
+	}
+	return entries;
+}
+
+function sanitizeSchema(value: unknown, depth: number, budget: ProjectionBudget): SanitizedSchema {
+	if (depth > MAX_SCHEMA_DEPTH) return { reason: "too_deep" };
+	if (!value || typeof value !== "object") return { reason: "invalid_keyword_value" };
+	// A Proxy could answer reflection differently from what Value.Check later observes.
+	if (types.isProxy(value)) return { reason: "unsupported_keyword" };
+	if (Array.isArray(value)) return { reason: "invalid_keyword_value" };
+	if (budget.ancestors.has(value)) return { reason: "cyclic_schema" };
+	// Every visit costs work and at least "{}" of output, including revisits of shared subschemas.
+	spend(budget, 1, 2);
+	budget.ancestors.add(value);
+	try {
+		return sanitizeNode(value, depth, budget);
+	} finally {
+		budget.ancestors.delete(value);
+	}
+}
+
+function sanitizeNode(value: object, depth: number, budget: ProjectionBudget): SanitizedSchema {
+	const entries = plainEntries(value, budget);
+	if (!entries) return { reason: "unsupported_keyword" };
 	const output: Record<string, unknown> = {};
-	const scalarKeys = [
-		"type",
-		"title",
-		"description",
-		"format",
-		"pattern",
-		"minimum",
-		"maximum",
-		"minLength",
-		"maxLength",
-		"minItems",
-		"maxItems",
-	];
-	for (const key of scalarKeys) {
-		const candidate = source[key];
-		if (["string", "number", "boolean"].includes(typeof candidate)) output[key] = candidate;
-	}
-	if (Array.isArray(source.required)) {
-		output.required = source.required.filter((item): item is string => typeof item === "string");
-	}
-	if (Array.isArray(source.enum)) output.enum = source.enum.filter(jsonScalar);
-	if (jsonValue(source.default)) output.default = source.default;
-	if (typeof source.additionalProperties === "boolean") {
-		output.additionalProperties = source.additionalProperties;
-	} else if (source.additionalProperties && typeof source.additionalProperties === "object") {
-		const additional = sanitizeSchema(source.additionalProperties, depth + 1);
-		if (additional) output.additionalProperties = additional;
-	}
-	if (source.properties && typeof source.properties === "object" && !Array.isArray(source.properties)) {
-		const properties: Record<string, unknown> = {};
-		for (const [name, schema] of Object.entries(source.properties as Record<string, unknown>)) {
-			const sanitized = sanitizeSchema(schema, depth + 1);
-			if (sanitized) properties[name] = sanitized;
+	for (const [key, candidate] of entries) {
+		if (key.startsWith("~")) {
+			if (!HIDDEN_KEYS.has(key)) return { reason: "unsupported_keyword" };
+			if (key === "~kind" && !(typeof candidate === "string" && KNOWN_KINDS.has(candidate))) {
+				return { reason: "unsupported_keyword" };
+			}
+			continue;
 		}
-		output.properties = properties;
+		if (candidate === undefined && METADATA_KEYS.has(key)) continue;
+		if (ANNOTATION_KEYS.has(key)) continue;
+		if (key === "default") {
+			// Defaults are descriptive only; non-scalar ones are dropped rather than walked.
+			if (jsonScalar(candidate)) {
+				spend(budget, 0, key.length + 3 + scalarChars(candidate));
+				output.default = candidate;
+			}
+			continue;
+		}
+		if (key === "properties") {
+			if (types.isProxy(candidate)) return { reason: "unsupported_keyword" };
+			if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+				return { reason: "invalid_keyword_value" };
+			}
+			const propertyEntries = plainEntries(candidate, budget);
+			if (!propertyEntries) return { reason: "invalid_keyword_value" };
+			spend(budget, 0, key.length + 5);
+			const properties: Record<string, unknown> = {};
+			for (const [name, schema] of propertyEntries) {
+				// Assigning "__proto__" would set the prototype instead of an own property, silently
+				// dropping its constraints from the advertised schema.
+				if (name === "__proto__") return { reason: "unsafe_property_name" };
+				spend(budget, 0, name.length + 3);
+				const sanitized = sanitizeSchema(schema, depth + 1, budget);
+				if ("reason" in sanitized) return sanitized;
+				properties[name] = sanitized.schema;
+			}
+			output.properties = properties;
+			continue;
+		}
+		if (key === "items" || (key === "additionalProperties" && typeof candidate !== "boolean")) {
+			spend(budget, 0, key.length + 3);
+			const sanitized = sanitizeSchema(candidate, depth + 1, budget);
+			if ("reason" in sanitized) return sanitized;
+			output[key] = sanitized.schema;
+			continue;
+		}
+		if (key === "anyOf" || key === "oneOf" || key === "allOf") {
+			const members = snapshotArray(candidate, budget);
+			if (typeof members === "string") return { reason: members };
+			if (members.length === 0) return { reason: "invalid_keyword_value" };
+			spend(budget, 0, key.length + 5);
+			const variants: Record<string, unknown>[] = [];
+			for (const item of members) {
+				const sanitized = sanitizeSchema(item, depth + 1, budget);
+				if ("reason" in sanitized) return sanitized;
+				variants.push(sanitized.schema);
+			}
+			output[key] = variants;
+			continue;
+		}
+		// Arrays are snapshotted once so validation and the advertised copy see the same elements.
+		let list: unknown[] | undefined;
+		if (key === "enum" || key === "required" || (key === "type" && typeof candidate === "object" && candidate !== null)) {
+			const snapshot = snapshotArray(candidate, budget);
+			if (typeof snapshot === "string") return { reason: snapshot };
+			list = snapshot;
+		}
+		let valid: boolean;
+		if (STRING_KEYS.has(key)) valid = typeof candidate === "string";
+		else if (NUMBER_KEYS.has(key)) valid = typeof candidate === "number" && Number.isFinite(candidate);
+		else if (key === "multipleOf") valid = typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0;
+		else if (COUNT_KEYS.has(key)) valid = Number.isSafeInteger(candidate) && (candidate as number) >= 0;
+		else if (key === "uniqueItems" || key === "additionalProperties") valid = typeof candidate === "boolean";
+		else if (key === "const") valid = jsonScalar(candidate);
+		else if (key === "type") {
+			valid =
+				(typeof candidate === "string" && JSON_TYPES.has(candidate)) ||
+				(list !== undefined &&
+					list.length > 0 &&
+					list.every((item) => typeof item === "string" && JSON_TYPES.has(item)));
+		} else if (key === "enum") {
+			valid = list !== undefined && list.length > 0 && list.every(jsonScalar);
+		} else if (key === "required") {
+			valid = list !== undefined && list.every((item) => typeof item === "string");
+		} else return { reason: "unsupported_keyword" };
+		if (!valid) return { reason: "invalid_keyword_value" };
+		// Every accepted value (and list member) is a JSON scalar at this point.
+		const scalars = (list ?? [candidate]) as Array<null | string | number | boolean>;
+		let chars = key.length + 3;
+		for (const item of scalars) chars += scalarChars(item);
+		spend(budget, 0, chars);
+		output[key] = list ?? candidate;
 	}
-	if (source.items) {
-		const items = sanitizeSchema(source.items, depth + 1);
-		if (items) output.items = items;
-	}
-	for (const key of ["anyOf", "oneOf", "allOf"] as const) {
-		if (!Array.isArray(source[key])) continue;
-		const variants = source[key].map((item) => sanitizeSchema(item, depth + 1)).filter((item) => item !== undefined);
-		if (variants.length) output[key] = variants;
-	}
-	if (output.type === undefined && output.properties !== undefined) output.type = "object";
-	if (output.type === undefined && output.items !== undefined) output.type = "array";
-	return Object.keys(output).length > 0 ? output : undefined;
+	// Some MCP consumers understand enum but not const; a one-value enum is equivalent.
+	if ("const" in output && !("enum" in output)) output.enum = [output.const];
+	// No `type` is ever inferred: beside enum, const or a combinator it could make the projection
+	// unsatisfiable. A typeless nested schema is kept as is; a typeless root is omitted (not_object).
+	return { schema: output };
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {
@@ -266,15 +460,6 @@ function toolError(text: string): CallToolResult {
 }
 
 function jsonScalar(value: unknown): value is null | string | number | boolean {
-	return value === null || ["string", "number", "boolean"].includes(typeof value);
-}
-
-function jsonValue(value: unknown): boolean {
-	if (jsonScalar(value)) return true;
-	if (Array.isArray(value)) return value.every(jsonValue);
-	return Boolean(
-		value &&
-			typeof value === "object" &&
-			Object.values(value as Record<string, unknown>).every(jsonValue),
-	);
+	if (typeof value === "number") return Number.isFinite(value);
+	return value === null || typeof value === "string" || typeof value === "boolean";
 }
