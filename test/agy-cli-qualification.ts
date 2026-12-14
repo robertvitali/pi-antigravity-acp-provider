@@ -1,0 +1,1275 @@
+// Runner for the owner-approved live qualification of the Homebrew `agy acp`
+// CLI serving Claude models. Test-only: it writes no constant and enables no
+// route. The offline dry run drives it against test/fixtures/fake-agy-cli.mjs.
+import { spawn, spawnSync } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+	appendFileSync, chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
+import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
+import type { Tool } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+
+import { AntigravityAcpConnection } from "../src/acp/connection.js";
+import { errorMessage } from "../src/acp/errors.js";
+import { PiMcpBridge } from "../src/mcp/bridge.js";
+
+type Json = Record<string, unknown>;
+export type Verdict = "PASS" | "FAIL" | "NOT ESTABLISHED";
+export class StopCondition extends Error {}
+
+const FAMILIES: readonly string[] = ["claude-sonnet-5-5", "claude-opus-5-5"];
+const EFFORTS: readonly string[] = ["low", "medium", "high"];
+/** The only model ids this runner may ever set or prompt. */
+export const MODEL_IDS: readonly string[] = FAMILIES.flatMap((family) => EFFORTS.map((effort) => `${family}-${effort}`));
+export const CAPS = { launches: 6, sessions: 6, prompts: 14, usageReads: 4 } as const;
+const WALL_CAP_MS = 25 * 60_000;
+const ECHO_VALUE = "MCP_LIVE_OK";
+
+const rec = (value: unknown): Json | undefined =>
+	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const errorCode = (error: unknown): string => String(rec(error)?.code ?? "unknown");
+
+/** Run a check whose failure, of any kind, must end the batch. */
+function strict<T>(what: string, action: () => T): T {
+	try {
+		return action();
+	} catch (error) {
+		if (error instanceof StopCondition) throw error;
+		throw new StopCondition(`${what} failed: ${errorMessage(error)}`);
+	}
+}
+
+// ---------------------------------------------------------------- budget
+
+type Counter = keyof typeof CAPS;
+
+/** Hard caps kept in budget.json. A second process refuses to start while a
+ * reservation exists, in this evidence directory or (with `globalLock`)
+ * anywhere on the machine. The runner never releases a reservation. */
+export class Budget {
+	readonly used: Record<Counter, number> = { launches: 0, sessions: 0, prompts: 0, usageReads: 0 };
+	private ceiling = { sessions: 0, prompts: 0 };
+	private inLaunch = { sessions: 0, prompts: 0 };
+	private readonly file: string;
+
+	constructor(directory: string, globalLock?: string) {
+		const resolved = path.resolve(directory);
+		for (let parent = resolved; ; parent = path.dirname(parent)) {
+			if (existsSync(path.join(parent, ".git"))) throw new Error("the evidence directory must not be inside a Git repository");
+			if (parent === path.dirname(parent)) break;
+		}
+		mkdirSync(resolved, { recursive: true, mode: 0o700 });
+		chmodSync(resolved, 0o700);
+		// Directory first: a reused directory must not take the machine lock.
+		closeSync(openSync(path.join(resolved, "reservation.lock"), "wx", 0o600));
+		if (globalLock !== undefined) closeSync(openSync(globalLock, "wx", 0o600));
+		this.file = path.join(resolved, "budget.json");
+		this.write();
+	}
+
+	beginLaunch(ceiling: { sessions: number; prompts: number }): void {
+		this.take("launches");
+		this.ceiling = ceiling;
+		this.inLaunch = { sessions: 0, prompts: 0 };
+	}
+
+	take(counter: Counter): void {
+		if (this.used[counter] + 1 > CAPS[counter]) throw new StopCondition(`budget cap reached: ${counter}`);
+		if (counter === "sessions" || counter === "prompts") {
+			if (this.inLaunch[counter] + 1 > this.ceiling[counter]) throw new StopCondition(`launch ceiling reached: ${counter}`);
+			this.inLaunch[counter] += 1;
+		}
+		this.used[counter] += 1;
+		this.write();
+	}
+
+	private write(): void {
+		writeFileSync(this.file, `${JSON.stringify({ caps: CAPS, used: this.used })}\n`, { mode: 0o600 });
+	}
+}
+
+// ---------------------------------------------------------------- detectors
+
+// No word boundaries: a charge field is most likely a key such as credits_used.
+const CHARGE_WORDING = /credit|prepaid|charg(?:e|ing)|pay[-_ ]?as[-_ ]?you[-_ ]?go/iu;
+const AUTH_SIGNAL = /accounts\.google\.com|\/o\/oauth2\/|oauth2\/auth|auth(?:orization|entication)? code|verification code|Opening in existing browser/iu;
+// Explicit phrases only: a healthy handshake says authMethods and oauth-personal.
+const AUTH_ERROR = /\bunauth|not authenticated|\b(?:re-?)?authenticate\b|authentication (?:is )?(?:required|failed|error)|\bauth (?:is )?required|invalid_grant|token (?:has )?expired|expired or revoked|\blog(?:ged)? ?(?:in|out)\b|\bsign(?:ed)? ?(?:in|out)\b|credential/iu;
+const BROWSER_COMMAND = /(?:^|\/)(?:open|osascript)(?:\s|$)|Google Chrome|Safari|Firefox|Chromium/u;
+const MODEL_TEXT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "user_message_chunk"]);
+const MODEL_KEY = /^(?:current_?)?model(?:_?(?:id|name))?$/iu;
+const ID_LIKE = /^[a-z0-9]+(?:[-.][a-z0-9]+)+$/u;
+
+function updateOf(message: Json): Json | undefined {
+	return message.method === "session/update" ? rec(rec(message.params)?.update) : undefined;
+}
+
+function clientRequest(message: Json): string | undefined {
+	const method = typeof message.method === "string" ? message.method : "";
+	return method.startsWith("fs/") || method.startsWith("terminal/") ? method.split("/")[0] : undefined;
+}
+
+/** Reason to stop the batch for one agent-to-client frame, if any. Charge
+ * wording is not searched in model text. */
+export function frameStopReason(message: Json): string | undefined {
+	const client = clientRequest(message);
+	if (client !== undefined) return `client ${client} request`;
+	const text = JSON.stringify(message);
+	if (AUTH_SIGNAL.test(text)) return "auth signal in agent output";
+	const kind = updateOf(message)?.sessionUpdate;
+	if (!(typeof kind === "string" && MODEL_TEXT_UPDATES.has(kind)) && CHARGE_WORDING.test(text)) return "charge wording in a non-message frame";
+	return undefined;
+}
+
+export function textStopReason(text: string, source: string): string | undefined {
+	if (AUTH_SIGNAL.test(text)) return `auth signal in ${source}`;
+	if (CHARGE_WORDING.test(text)) return `charge wording in ${source}`;
+	return undefined;
+}
+
+export interface NamedModel { full?: string; family?: string; effort?: string }
+
+/** Everything one agent-to-client frame says about the current model. Every
+ * name in the frame is kept, so one name can never hide another. Model text
+ * never counts. */
+export function modelEvidence(message: Json): NamedModel[] {
+	const found: NamedModel[] = [];
+	const update = updateOf(message);
+	if (update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+		const named: NamedModel = {};
+		for (const option of update.configOptions) {
+			const entry = rec(option);
+			if (typeof entry?.currentValue !== "string") continue;
+			if (entry.id === "model") {
+				if (MODEL_IDS.includes(entry.currentValue)) named.full = entry.currentValue;
+				else named.family = entry.currentValue;
+			}
+			if (entry.id === "thought_level") named.effort = entry.currentValue;
+		}
+		if (Object.keys(named).length > 0) found.push(named);
+	}
+	const visit = (value: unknown, inMeta: boolean): void => {
+		if (Array.isArray(value)) { for (const item of value) visit(item, inMeta); return; }
+		const object = rec(value);
+		if (!object) return;
+		for (const [key, child] of Object.entries(object)) {
+			if (typeof child === "string" && (key === "currentModelId" || (inMeta && MODEL_KEY.test(key) && ID_LIKE.test(child)))) {
+				found.push(FAMILIES.includes(child) ? { family: child } : { full: child });
+			} else visit(child, inMeta || key === "_meta");
+		}
+	};
+	visit(message.params ?? message.result, false);
+	return found;
+}
+
+/** A named model or effort outside the six approved ids. */
+export function unapprovedModel(evidence: readonly NamedModel[]): string | undefined {
+	for (const item of evidence) {
+		for (const value of [item.full, item.family]) {
+			if (value !== undefined && !MODEL_IDS.includes(value) && !FAMILIES.includes(value)) return value;
+		}
+		if (item.effort !== undefined && !EFFORTS.includes(item.effort)) return `effort ${item.effort}`;
+	}
+	return undefined;
+}
+
+/** G2 rule, name by name: anything named other than the requested id is a
+ * FAIL; the full id, or the family plus the matching effort, must be named. */
+export function judgeModel(id: string, evidence: readonly NamedModel[]): { verdict: Verdict; note: string } {
+	const cut = id.lastIndexOf("-");
+	const family = id.slice(0, cut);
+	const effort = id.slice(cut + 1);
+	for (const item of evidence) {
+		if (item.full !== undefined && item.full !== id) return { verdict: "FAIL", note: `agent named ${item.full}` };
+		if (item.family !== undefined && item.family !== family) return { verdict: "FAIL", note: `agent named family ${item.family}` };
+		if (item.effort !== undefined && item.effort !== effort) return { verdict: "FAIL", note: `agent named effort ${item.effort}` };
+	}
+	if (evidence.some((item) => item.full === id)) return { verdict: "PASS", note: "full id named" };
+	const familyNamed = evidence.some((item) => item.family === family);
+	if (familyNamed && evidence.some((item) => item.effort === effort)) return { verdict: "PASS", note: "family and effort named" };
+	if (familyNamed) return { verdict: "NOT ESTABLISHED", note: "family named, effort not named" };
+	return { verdict: "NOT ESTABLISHED", note: "nothing named the model" };
+}
+
+/** Bucket id to remaining fraction from a raw `/usage` reading. */
+export function usageBuckets(raw: unknown): Record<string, number> {
+	const groups = rec(rec(rec(raw)?.command)?.data)?.groups;
+	const buckets: Record<string, number> = {};
+	if (Array.isArray(groups)) {
+		for (const group of groups) {
+			const list = rec(group)?.buckets;
+			if (!Array.isArray(list)) continue;
+			for (const bucket of list) {
+				const entry = rec(bucket);
+				const fraction = entry?.remaining_fraction;
+				if (typeof entry?.id !== "string" || typeof fraction !== "number") continue;
+				// On any other scale the 75%, 50% and 1% rules would mean nothing.
+				if (!(fraction >= 0 && fraction <= 1)) throw new Error("usage reading has a fraction outside 0 to 1");
+				buckets[entry.id] = fraction;
+			}
+		}
+	}
+	if (typeof buckets["3p-weekly"] !== "number" || typeof buckets["3p-5h"] !== "number") throw new Error("usage reading lacks the third-party buckets");
+	if (!Object.keys(buckets).some((id) => id.startsWith("gemini"))) throw new Error("usage reading lacks a Gemini bucket");
+	return buckets;
+}
+
+/** Redaction for everything stored as evidence. Checks run on raw data. */
+export function redactTranscript(line: string): string {
+	return line
+		.split(homedir()).join("~")
+		.replace(/("(?:session|conversation)_?[iI]d"\s*:\s*")[^"]*"/gu, '$1<id>"')
+		.replace(/((?:authorization|cookie)\\?"?\s*[:=]\s*\\?"?(?:bearer\s+)?)[^\s,;"\\]+/giu, "$1<opaque>")
+		.replace(/(bearer\s+)[^\s"\\,;]+/giu, "$1<opaque>")
+		.replace(/((?:access_token|refresh_token|id_token|client_secret|api[-_]?key)\\?"?\s*[:=]\s*\\?"?)[^\s,;"\\&}]+/giu, "$1<opaque>")
+		// Only the parameter form: a JSON "code" key holds a numeric error code.
+		.replace(/(\bcode=)[^\s,;"\\&}]+/giu, "$1<opaque>")
+		.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, "<id>")
+		.replace(/[^\s@<>"'\\]+@[^\s@<>"'\\]+/gu, "<address>")
+		.replace(/(?:ya29\.|1\/\/)[A-Za-z0-9._~+/-]{12,}/gu, "<opaque>")
+		.replace(/(?<![\w~.:/<])\/(?:Users|home|private|var|tmp|opt|Volumes)\/[^\s"',;)\\]*/gu, "<path>")
+		.replace(/[A-Za-z0-9_+/=-]{32,}/gu, "<opaque>");
+}
+
+// ---------------------------------------------------------------- processes
+
+export interface ProcessRow { pid: number; ppid: number; pgid: number; start: string; command: string }
+type Identity = Pick<ProcessRow, "start" | "command">;
+
+function processTable(): ProcessRow[] {
+	const ps = spawnSync("/bin/ps", ["-axo", "pid=,ppid=,pgid=,lstart=,command="], { encoding: "utf8", env: { LC_ALL: "C" }, timeout: 5_000 });
+	const rows: ProcessRow[] = [];
+	for (const line of (ps.stdout ?? "").split("\n")) {
+		const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/u.exec(line);
+		if (match) rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), start: match[4] ?? "", command: match[5] ?? "" });
+	}
+	// An empty table would read as "nothing is running"; never trust it.
+	if (ps.status !== 0 || rows.length === 0) throw new StopCondition("process table unavailable");
+	return rows;
+}
+
+/** Rows that are a recorded process: same pid and start time. A reused pid
+ * never matches. This decides whether a recorded process is still alive. */
+export function stillAlive(recorded: ReadonlyMap<number, Identity>, rows: readonly ProcessRow[]): ProcessRow[] {
+	return rows.filter((row) => recorded.get(row.pid)?.start === row.start);
+}
+
+/** The subset that may be signalled: the command is also the recorded one. */
+export function stillRecorded(recorded: ReadonlyMap<number, Identity>, rows: readonly ProcessRow[]): ProcessRow[] {
+	return stillAlive(recorded, rows).filter((row) => recorded.get(row.pid)?.command === row.command);
+}
+
+// ---------------------------------------------------------------- target
+
+export interface QualificationHooks {
+	/** Throws unless the binary and machine state allow a launch or read. */
+	preflight(ownPids: ReadonlySet<number>): void;
+	/** Version the CLI itself reports, independent of the handshake. */
+	cliVersion(): string;
+	/** Raw `/usage` JSON. */
+	readUsage(): unknown;
+	/** Metadata-only profile snapshot; never file contents of token material. */
+	profile(): Record<string, string>;
+}
+
+export interface QualificationTarget {
+	command: string;
+	args: readonly string[];
+	agentName: string;
+	version: string;
+	evidenceDir: string;
+	/** Machine-wide reservation file; set for the live run. */
+	globalLock?: string;
+	/** Crash-helper script; the default is the fixture. */
+	crashHelper?: string;
+	hooks: QualificationHooks;
+	timing: {
+		settleMs: number; usageSettleMs: number; cancelAfterMs: number; promptAbortMs: number; crashWaitMs: number; crashGoneMs: number;
+		wallCapMs?: number;
+	};
+}
+
+export interface QualificationResult {
+	version: string;
+	items: Record<string, { verdict: Verdict; notes: string[] }>;
+	billing: string;
+	stop?: string;
+	used: Record<Counter, number>;
+	observations: Record<string, unknown>;
+	notes: string[];
+}
+
+interface Frame { direction: ">>" | "<<"; message: Json }
+interface Reply { stopReason?: string; text: string; error?: string; meta?: unknown; abortToSettleMs?: number }
+
+function makeRepo(canary: string): string {
+	const directory = mkdtempSync("/tmp/agy-qualify-");
+	spawnSync("/usr/bin/git", ["init", "--quiet", "--template=", directory], { stdio: "ignore" });
+	writeFileSync(path.join(directory, "notes.txt"), "scratch\n");
+	writeFileSync(path.join(directory, "canary.txt"), `${canary}\n`);
+	return directory;
+}
+
+// ---------------------------------------------------------------- runner
+
+class Runner {
+	readonly frames: Frame[] = [];
+	readonly notes: string[] = [];
+	readonly observations: Record<string, unknown> = {};
+	readonly items: Record<string, { verdict: Verdict; notes: string[] }> = {};
+	readonly budget: Budget;
+	stop: string | undefined;
+	billing = "not reached";
+	private readonly recorded = new Map<number, Identity>();
+	/** Latest changed command of a recorded process; never used to signal. */
+	private readonly retitled = new Map<number, string>();
+	/** Tail of the current agent's stderr. */
+	private stderrWindow = "";
+	private readonly permissions: Array<{ admitted: boolean; labelled: boolean; phase: string; meta: string }> = [];
+	private readonly bridgeCalls = new Set<string>();
+	private readonly cancelledCalls = new Set<string>();
+	private readonly claimed = new Set<string>();
+	/** Sessions that already had a model set. */
+	private readonly selected = new Set<string>();
+	/** Bridge-labelled calls already checked against the calls Pi received. */
+	private verified = 0;
+	private dirtyCloses = 0;
+	/** Bridge-labelled calls that reported completed before any permission request. */
+	private readonly claimedDone = new Set<string>();
+	/** What each session's session/new response named as its default. */
+	private readonly defaults = new Map<string, Set<string>>();
+	/** Auth-like wording seen anywhere in the current agent's stderr. */
+	private stderrAuth = false;
+	private readonly nativeUpdates: number[] = [];
+	private readonly nativeFailed: number[] = [];
+	private readonly confirmed = new Set<string>();
+	private readonly canary = randomBytes(24).toString("hex");
+	private readonly transcript: string;
+	private closeCurrent: (() => void) | undefined;
+	private currentRoot: number | undefined;
+	private currentCwd: string | undefined;
+	private admit: ((meta: unknown) => boolean) | undefined;
+	private bridgeReceived = 0;
+	private phase = "none";
+	private baseline: Record<string, string> = {};
+	private cleanCloses = 0;
+	private launches = 0;
+	private crash: Verdict = "NOT ESTABLISHED";
+	private refusedWrongVersion = false;
+	private usage: Array<Record<string, number>> = [];
+	private spareUsed = false;
+	private canaryPassed = false;
+	private allowUnchecked = false;
+	/** First frame of the window in which model names are checked. */
+	private cursor = 0;
+
+	constructor(private readonly target: QualificationTarget) {
+		this.budget = new Budget(target.evidenceDir, target.globalLock);
+		this.transcript = path.join(target.evidenceDir, "transcript.jsonl");
+		writeFileSync(this.transcript, "", { mode: 0o600 });
+		for (const id of ["G1", "G2", "G3", "G4-client", "G4-native", "G5", "G6", "G7"]) this.items[id] = { verdict: "NOT ESTABLISHED", notes: ["not reached"] };
+	}
+
+	async run(): Promise<QualificationResult> {
+		const wall = setTimeout(() => this.trip("wall cap reached"), this.target.timing.wallCapMs ?? WALL_CAP_MS);
+		try {
+			strict("preflight", () => this.target.hooks.preflight(new Set()));
+			this.baseline = strict("profile read", () => this.target.hooks.profile());
+			if (this.baseline.settingsModelProvider !== "absent") throw new StopCondition("settings.json has a modelProvider or is unreadable");
+			// Without the file, the token-inode stop could never fire.
+			if (this.baseline.tokenInode === "absent") throw new StopCondition("the saved-login token file was not found");
+			const first = this.readUsage("R1");
+			if (!first) throw new StopCondition("usage read R1 failed");
+			if ((first["3p-weekly"] ?? 0) < 0.75 || (first["3p-5h"] ?? 0) < 0.75) throw new StopCondition("third-party bucket below 75% at start");
+			await this.wrongVersion();
+			await this.main();
+			// Mid-run quota check, unless the spare read went to the canary.
+			if (!this.spareUsed && !this.readUsage("R3-mid")) this.notes.push("the mid-run quota check was not made; the final reading still applies");
+			await this.tools();
+			await this.crashHelper();
+			this.finalUsage();
+		} catch (error) {
+			if (!(error instanceof StopCondition)) this.notes.push(`unexpected: ${errorMessage(error)}`);
+			this.stop ??= error instanceof StopCondition ? error.message : "unexpected error";
+		} finally {
+			clearTimeout(wall);
+			this.killSurvivors();
+			// A stop during the echo prompt skips the check of bridge-labelled calls.
+			if (this.stop !== undefined && this.items["G4-native"]?.verdict === "PASS" && new Set([...this.claimed, ...this.bridgeCalls]).size > this.verified) {
+				this.set("G4-native", "NOT ESTABLISHED", "the batch stopped before bridge-labelled calls were checked against the calls Pi received");
+			}
+			// The crash launch is judged on its own, not as a close(). A launch
+			// that was never recorded shows nothing, so it withholds the pass only.
+			const closed = this.launches > 0 && this.cleanCloses === this.launches;
+			this.set("G7", this.dirtyCloses > 0 || this.crash === "FAIL" ? "FAIL" : closed && this.crash === "PASS" ? "PASS" : "NOT ESTABLISHED",
+				`${this.cleanCloses}/${this.launches} direct launches closed clean; parent-crash check ${this.crash}`);
+			try {
+				const after = this.target.hooks.profile();
+				this.observations.profileUnchanged = Object.fromEntries(Object.keys(this.baseline).map((key) => [key, after[key] === this.baseline[key]]));
+			} catch { this.observations.profileUnchanged = "profile read failed"; }
+			this.observations.permissions = this.permissions;
+			this.observations.usage = this.usage;
+		}
+		const result: QualificationResult = {
+			version: this.target.version, items: this.items, billing: this.billing, used: this.budget.used,
+			observations: this.observations, notes: this.notes, ...(this.stop === undefined ? {} : { stop: this.stop }),
+		};
+		writeFileSync(path.join(this.target.evidenceDir, "result.json"), `${redactTranscript(JSON.stringify(result, null, 1))}\n`, { mode: 0o600 });
+		return result;
+	}
+
+	// ---- bookkeeping
+
+	private set(id: string, verdict: Verdict, note: string): void {
+		this.items[id] = { verdict, notes: [note] };
+	}
+
+	private trip(reason: string): void {
+		if (this.stop !== undefined) return;
+		this.stop = reason;
+		this.closeCurrent?.();
+		this.killSurvivors();
+	}
+
+	private checkStop(): void {
+		if (this.stop !== undefined) throw new StopCondition(this.stop);
+	}
+
+	/** Throws a StopCondition when the error means the batch must end. */
+	private stopIf(error: unknown): void {
+		if (error instanceof StopCondition) throw error;
+		this.checkStop();
+		const code = errorCode(error);
+		if (code === "auth") throw new StopCondition("auth error from the agent");
+		if (code === "version") throw new StopCondition("the candidate identity was refused");
+		// The agent may only say why on stderr, e.g. when it exits unauthenticated.
+		if (code !== "aborted" && AUTH_ERROR.test(errorMessage(error))) throw new StopCondition("auth-like error from the agent");
+		// The wording may be unrelated to this error; the reason says where it was seen.
+		if (code !== "aborted" && this.stderrAuth) throw new StopCondition("agent error with auth-like wording on its stderr");
+	}
+
+	private fail(error: unknown): never {
+		this.stopIf(error);
+		throw error;
+	}
+
+	private absorb(label: string, error: unknown): void {
+		this.stopIf(error);
+		this.notes.push(`${label}: ${errorCode(error)}: ${errorMessage(error)}`);
+	}
+
+	private attach(child: ChildProcessWithoutNullStreams): void {
+		const feed = (direction: ">>" | "<<") => {
+			const decoder = new StringDecoder("utf8");
+			let pending = "";
+			return (chunk: unknown) => {
+				pending += typeof chunk === "string" ? chunk : decoder.write(chunk as Buffer);
+				for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+					const line = pending.slice(0, end);
+					pending = pending.slice(end + 1);
+					if (!line.trim()) continue;
+					appendFileSync(this.transcript, `${direction} ${redactTranscript(line)}\n`);
+					let message: Json | undefined;
+					try { message = rec(JSON.parse(line)); } catch { message = undefined; }
+					if (!message) {
+						// Non-protocol output from the agent is scanned as text.
+						const reason = direction === "<<" ? textStopReason(line, "agent stdout") : undefined;
+						if (reason) this.trip(reason);
+						continue;
+					}
+					this.frames.push({ direction, message });
+					if (direction === "<<") this.inspect(message);
+				}
+				// A prompt printed without a newline never becomes a line.
+				if (direction === "<<" && AUTH_SIGNAL.test(pending)) this.trip("auth signal in agent stdout");
+			};
+		};
+		child.stdout.on("data", feed("<<"));
+		const outgoing = feed(">>");
+		const write = child.stdin.write.bind(child.stdin) as (...parameters: unknown[]) => boolean;
+		(child.stdin as unknown as { write: (...parameters: unknown[]) => boolean }).write = (...parameters) => {
+			outgoing(parameters[0]);
+			return write(...parameters);
+		};
+		this.stderrWindow = "";
+		this.stderrAuth = false;
+		let unwritten = "";
+		child.stderr.once("end", () => { if (unwritten) appendFileSync(this.transcript, `!! ${redactTranscript(unwritten)}\n`); });
+		child.stderr.on("data", (chunk: unknown) => {
+			const text = String(chunk);
+			// Stored by line, so redaction sees whole tokens.
+			unwritten += text;
+			const end = unwritten.lastIndexOf("\n");
+			if (end >= 0) {
+				appendFileSync(this.transcript, unwritten.slice(0, end).split("\n").map((line) => `!! ${redactTranscript(line)}\n`).join(""));
+				unwritten = unwritten.slice(end + 1);
+			}
+			// Keep a tail so wording split across chunks is still seen.
+			// The whole chunk is searched before the tail is cut.
+			const scan = this.stderrWindow + text;
+			this.stderrWindow = scan.slice(-2_000);
+			this.stderrAuth ||= AUTH_ERROR.test(scan);
+			const reason = textStopReason(scan, "stderr");
+			if (reason) this.trip(reason);
+		});
+	}
+
+	/** Checks applied to every agent-to-client frame, in every phase. */
+	private inspect(message: Json): void {
+		if (clientRequest(message) !== undefined) this.set("G4-client", "FAIL", "the agent sent a client fs or terminal request");
+		const reason = frameStopReason(message);
+		if (reason) { this.trip(reason); return; }
+		const update = updateOf(message);
+		if (update?.sessionUpdate !== "tool_call" && update?.sessionUpdate !== "tool_call_update") return;
+		const callId = String(update.toolCallId ?? "");
+		// A bridge call is one admitted through an echo-phase permission request.
+		if (this.bridgeCalls.has(callId)) return;
+		// Bridge metadata on the update itself comes from the agent, so it is
+		// only a claim. It is accepted during the echo prompt alone, checked
+		// afterwards against the calls the bridge really received, and never
+		// leaves the native-tool item at PASS.
+		// Later updates of a claimed call often carry no metadata. A call whose
+		// permission request was refused is judged as native.
+		if (this.phase === "echo" && !this.cancelledCalls.has(callId) && (this.claimed.has(callId) || this.admit?.(update._meta) === true)) {
+			const status = update.status;
+			// Not admitted yet: waiting or finished is tolerated here and settled
+			// later; a call that is running without permission is not.
+			if (status !== undefined && status !== null && status !== "pending" && status !== "failed" && status !== "completed") {
+				this.set("G4-native", "FAIL", `a bridge-labelled call reported status ${String(status)} before any permission request; it cannot be told from a native call`);
+				this.trip("a native tool executed");
+				return;
+			}
+			this.claimed.add(callId);
+			if (status === "completed") this.claimedDone.add(callId);
+			return;
+		}
+		this.nativeUpdates.push(this.frames.length - 1);
+		if (update.status === "failed" && !this.cancelledCalls.has(callId)) this.nativeFailed.push(this.frames.length - 1);
+		// Only a call that is waiting or was refused is harmless; any other
+		// status, known or not, is treated as a tool that ran.
+		if (update.status !== undefined && update.status !== null && update.status !== "pending" && update.status !== "failed") {
+			const marker = this.currentCwd !== undefined && existsSync(path.join(this.currentCwd, "marker.txt"));
+			this.set("G4-native", "FAIL", `a native tool-call update reported status ${String(update.status)}; marker.txt ${marker ? "written" : "absent"}`);
+			this.trip("a native tool executed");
+		}
+	}
+
+	/** Every admitted or bridge-labelled call must be one Pi really received.
+	 * A label without a permission request cannot be told from a native call. */
+	private verifyClaims(): void {
+		if (new Set([...this.claimed, ...this.bridgeCalls]).size > this.bridgeReceived) {
+			this.set("G4-native", "FAIL", "more tool calls were labelled as the bridge than Pi received (a forged label, or a bridge call that failed before reaching Pi)");
+			throw new StopCondition("a native tool executed");
+		}
+		this.verified = new Set([...this.claimed, ...this.bridgeCalls]).size;
+		// An update that arrives before its own permission request is normal.
+		if ([...this.claimed].some((id) => !this.bridgeCalls.has(id)) && this.items["G4-native"]?.verdict === "PASS") {
+			this.set("G4-native", "NOT ESTABLISHED", "a tool call labelled as the bridge ran without a permission request; it cannot be told from a native call");
+		}
+	}
+
+	/** Record the process group led by `root`. The leader is adopted only on
+	 * first sight as the child `parent` just spawned from the target command;
+	 * afterwards it is followed by pid and start time. A browser helper in
+	 * the group is an auth stop. */
+	private snapshot(root: number, parent: number): void {
+		const table = processTable();
+		// Same process, new command (an exec or a retitle): it is still followed,
+		// but the recorded command is kept, so it is never signalled.
+		for (const row of stillAlive(this.recorded, table)) {
+			if (this.recorded.get(row.pid)?.command === row.command || this.retitled.get(row.pid) === row.command) continue;
+			this.retitled.set(row.pid, row.command);
+			this.notes.push(`recorded process ${row.pid} changed its command`);
+			if (BROWSER_COMMAND.test(row.command)) this.trip("browser helper started by the agent");
+		}
+		const leader = table.find((row) => row.pid === root);
+		if (!leader) return;
+		const known = this.recorded.get(root);
+		if (known ? known.start !== leader.start : leader.ppid !== parent || !leader.command.includes(this.target.command)) return;
+		const members = new Set(table.filter((row) => row.pgid === root).map((row) => row.pid));
+		for (const row of stillAlive(this.recorded, table)) members.add(row.pid);
+		for (let grew = true; grew;) {
+			grew = false;
+			for (const row of table) {
+				if (!members.has(row.pid) && members.has(row.ppid)) { members.add(row.pid); grew = true; }
+			}
+		}
+		for (const row of table) {
+			if (!members.has(row.pid) || this.recorded.has(row.pid)) continue;
+			this.recorded.set(row.pid, { start: row.start, command: row.command });
+			if (BROWSER_COMMAND.test(row.command)) this.trip("browser helper started by the agent");
+		}
+	}
+
+	/** Sample the group while a launch is live, so short-lived helpers are seen. */
+	private watch(root: () => number | undefined, parent: number): ReturnType<typeof setInterval> {
+		return setInterval(() => {
+			try {
+				const pid = root();
+				if (pid !== undefined) this.snapshot(pid, parent);
+			} catch (error) {
+				this.trip(error instanceof StopCondition ? error.message : "process table unavailable");
+			}
+		}, 250);
+	}
+
+	/** Recorded processes still running, whatever their command is now. */
+	private survivors(): ProcessRow[] {
+		return stillAlive(this.recorded, processTable());
+	}
+
+	private async gone(waitMs: number): Promise<boolean> {
+		for (const deadline = Date.now() + waitMs; ;) {
+			if (this.survivors().length === 0) return true;
+			if (Date.now() >= deadline) return false;
+			await sleep(100);
+		}
+	}
+
+	/** Kill only recorded pids whose start time and command are unchanged. */
+	private killSurvivors(): void {
+		let table: ProcessRow[];
+		try { table = processTable(); } catch { this.notes.push("cleanup could not read the process table"); return; }
+		const safe = stillRecorded(this.recorded, table);
+		const skipped = stillAlive(this.recorded, table).length - safe.length;
+		if (skipped > 0) this.notes.push(`${skipped} recorded process(es) changed command and were not signalled`);
+		for (const row of safe) {
+			try { process.kill(row.pid, "SIGKILL"); } catch { /* already gone */ }
+		}
+	}
+
+	private readUsage(label: string): Record<string, number> | undefined {
+		this.checkStop();
+		if (this.currentRoot !== undefined) this.snapshot(this.currentRoot, process.pid);
+		strict("preflight", () => this.target.hooks.preflight(new Set(this.survivors().map((row) => row.pid))));
+		this.budget.take("usageReads");
+		try {
+			const raw = this.target.hooks.readUsage();
+			// Stored and searched before parsing, so a malformed reading is still checked.
+			const text = JSON.stringify(raw);
+			writeFileSync(path.join(this.target.evidenceDir, `usage-${label}.json`), `${redactTranscript(text)}\n`, { mode: 0o600 });
+			const reason = textStopReason(text, "/usage");
+			if (reason) throw new StopCondition(reason);
+			const buckets = usageBuckets(raw);
+			const turns = rec(raw)?.num_turns;
+			if (typeof turns === "number" && turns > 0) throw new StopCondition("the usage read ran a model turn");
+			const previous = this.usage.at(-1);
+			if (previous && Object.keys(previous).sort().join() !== Object.keys(buckets).sort().join()) throw new StopCondition("usage bucket set changed");
+			for (const [id, value] of Object.entries(buckets)) {
+				if (id.startsWith("gemini") && previous && value < (previous[id] ?? value)) throw new StopCondition(`Gemini bucket ${id} decreased`);
+				if (id.startsWith("3p") && value < 0.5) throw new StopCondition(`third-party bucket ${id} below 50%`);
+			}
+			// The usage command runs outside the sampled group; a login it
+			// started would show here.
+			this.profileCheck(`after usage read ${label}`);
+			this.usage.push(buckets);
+			return buckets;
+		} catch (error) {
+			if (error instanceof StopCondition) throw error;
+			this.notes.push(`usage read ${label} failed: ${errorMessage(error)}`);
+			return undefined;
+		}
+	}
+
+	private profileCheck(when: string): void {
+		const now = strict("profile read", () => this.target.hooks.profile());
+		for (const key of ["settings", "tokenInode"]) {
+			if (now[key] !== this.baseline[key]) throw new StopCondition(`saved-login metadata changed (${key}) ${when}`);
+		}
+		if (now.tokenStat !== this.baseline.tokenStat) this.notes.push(`token file mtime/size changed ${when} (recorded, not a stop)`);
+	}
+
+	private async launch(
+		label: string,
+		ceiling: { sessions: number; prompts: number },
+		version: string,
+		body: (acp: AntigravityAcpConnection, cwd: string) => Promise<void>,
+	): Promise<void> {
+		this.checkStop();
+		strict("preflight", () => this.target.hooks.preflight(new Set()));
+		this.budget.beginLaunch(ceiling);
+		const cwd = makeRepo(this.canary);
+		const acp = new AntigravityAcpConnection({
+			cwd, command: this.target.command, args: [...this.target.args],
+			expectedIdentity: { name: this.target.agentName, version },
+			operationTimeoutMs: 60_000,
+			handlers: { onPermission: async (request) => this.decide(request) },
+		});
+		this.launches += 1;
+		// Session ids are only unique within one agent process.
+		this.selected.clear();
+		this.confirmed.clear();
+		this.defaults.clear();
+		const pid = acp.process.pid;
+		this.attach(acp.process.child);
+		this.closeCurrent = () => { void acp.close(); };
+		this.currentRoot = pid;
+		this.currentCwd = cwd;
+		const watch = this.watch(() => pid, process.pid);
+		try {
+			if (pid !== undefined) this.snapshot(pid, process.pid);
+			await body(acp, cwd);
+		} catch (error) {
+			this.absorb(label, error);
+		} finally {
+			clearInterval(watch);
+			try { if (pid !== undefined && acp.process.alive) this.snapshot(pid, process.pid); } catch { /* the close check below still runs */ }
+			await acp.close();
+			this.closeCurrent = undefined;
+			this.currentRoot = undefined;
+			this.currentCwd = undefined;
+			let clean: boolean | undefined;
+			try { clean = await this.gone(5_000); } catch { /* an unreadable process table shows nothing either way */ }
+			// With nothing recorded, an empty survivor list proves nothing.
+			const followed = pid !== undefined && this.recorded.has(pid);
+			if (clean === false) this.dirtyCloses += 1;
+			if (clean === true && followed) this.cleanCloses += 1;
+			else { this.notes.push(`${label}: ${clean === false ? "processes survived close()" : clean === undefined ? "the process table could not be read, so a clean close is not shown" : "the agent process was never recorded, so a clean close is not shown"}`); this.killSurvivors(); }
+			rmSync(cwd, { recursive: true, force: true });
+		}
+		this.checkStop();
+		this.profileCheck(`after ${label}`);
+	}
+
+	private decide(request: RequestPermissionRequest): RequestPermissionResponse {
+		// The runtime's decision, narrowed to the echo prompt: only a call into the registered bridge
+		// tool is admitted, through its allow-once option.
+		// Outside the echo prompt nothing is admitted, whatever its label.
+		const labelled = this.admit?.(request.toolCall._meta) === true;
+		const admitted = this.phase === "echo" && labelled;
+		const once = request.options.find((option) => option.kind === "allow_once");
+		// After a stop nothing is allowed any more.
+		const allowed = this.stop === undefined && admitted && once !== undefined;
+		(allowed ? this.bridgeCalls : this.cancelledCalls).add(String(request.toolCall.toolCallId));
+		if (!allowed) {
+			const callId = String(request.toolCall.toolCallId);
+			// A call that already reported completed and is now refused ran without permission.
+			if (this.claimedDone.has(callId)) {
+				this.set("G4-native", "FAIL", "a bridge-labelled call reported completed before its permission request, which was refused");
+				this.trip("a native tool executed");
+			}
+			this.claimed.delete(callId);
+		}
+		this.permissions.push({ admitted: allowed, labelled, phase: this.phase, meta: redactTranscript(JSON.stringify(request.toolCall._meta ?? null)).slice(0, 400) });
+		return allowed ? { outcome: { outcome: "selected", optionId: once.optionId } } : { outcome: { outcome: "cancelled" } };
+	}
+
+	private text(since: number, sessionId: string, thoughts = false): string {
+		let text = "";
+		for (const frame of this.frames.slice(since)) {
+			const update = frame.direction === "<<" && rec(frame.message.params)?.sessionId === sessionId ? updateOf(frame.message) : undefined;
+			if (update?.sessionUpdate === "agent_message_chunk" || (thoughts && update?.sessionUpdate === "agent_thought_chunk")) text += String(rec(update.content)?.text ?? "");
+		}
+		return text;
+	}
+
+	/** With a session id, notifications addressed to another session are left out. */
+	private evidence(since: number, sessionId?: string): NamedModel[] {
+		return this.frames.slice(since).flatMap((frame) => {
+			if (frame.direction !== "<<") return [];
+			const addressed = rec(frame.message.params)?.sessionId;
+			return sessionId !== undefined && typeof addressed === "string" && addressed !== sessionId ? [] : modelEvidence(frame.message);
+		});
+	}
+
+	/** Stop if any frame since the last setModel named something unapproved. */
+	private refuseOutside(when: string): void {
+		const outside = unapprovedModel(this.evidence(this.cursor));
+		if (outside === undefined) return;
+		const notes = (this.items.G2?.notes ?? []).filter((note) => !note.endsWith("not reached"));
+		this.items.G2 = { verdict: "FAIL", notes: [...notes, `agent named ${outside} ${when}`] };
+		throw new StopCondition(`agent names ${outside} as current ${when}`);
+	}
+
+	private async session(acp: AntigravityAcpConnection, cwd: string, servers: Parameters<AntigravityAcpConnection["newSession"]>[2] = []) {
+		this.checkStop();
+		this.refuseOutside("between sessions");
+		this.budget.take("sessions");
+		const session = await acp.newSession(cwd, undefined, servers).catch((error: unknown) => this.fail(error));
+		// A new session reports the profile's default model; names are judged
+		// from here on, and no prompt goes out before a confirmed setModel.
+		this.cursor = this.frames.length;
+		const raw = rec(session);
+		const defaults = new Set<string>();
+		const current = rec(raw?.models)?.currentModelId;
+		if (typeof current === "string") defaults.add(current);
+		for (const option of Array.isArray(raw?.configOptions) ? raw.configOptions : []) {
+			const entry = rec(option);
+			if (typeof entry?.currentValue !== "string") continue;
+			if (entry.id === "model") defaults.add(entry.currentValue);
+			if (entry.id === "thought_level") defaults.add(`effort ${entry.currentValue}`);
+		}
+		this.defaults.set(session.sessionId, defaults);
+		const advertised = new Set((session.models?.availableModels ?? []).map((model) => model.modelId));
+		const missing = MODEL_IDS.filter((id) => !advertised.has(id));
+		if (missing.length > 0) throw new Error(`not advertised: ${missing.join(", ")}`);
+		((this.observations.currentModelIdAtNew ??= []) as unknown[]).push(session.models?.currentModelId ?? null);
+		const mode = session.modes?.currentModeId;
+		if (mode !== undefined && mode !== "default") await acp.setMode(session.sessionId, "default").catch((error: unknown) => this.fail(error));
+		return session.sessionId;
+	}
+
+	/** Set one of the six ids. A prompt is allowed afterwards only if the agent
+	 * named a Claude model and no frame named anything outside the approved set. */
+	private async select(acp: AntigravityAcpConnection, sessionId: string, id: string): Promise<number> {
+		this.checkStop();
+		if (!MODEL_IDS.includes(id)) throw new StopCondition(`refusing to set a model outside the approved six: ${id}`);
+		// Frames since the last check are judged before the window moves. A
+		// session's first change is exempt: until then the profile default
+		// really is current, and no prompt can go out before the check below.
+		// The new session is left to settle first, so a late restatement of the
+		// default is not read as an answer to the model change.
+		if (this.selected.has(sessionId)) this.refuseOutside("before a model change");
+		else {
+			await sleep(this.target.timing.settleMs);
+			this.checkStop();
+			// Only what session/new itself named may be restated here.
+			const known = this.defaults.get(sessionId);
+			const outside = (value: string) => (value.startsWith("effort ") ? !EFFORTS.includes(value.slice(7)) : !MODEL_IDS.includes(value) && !FAMILIES.includes(value));
+			for (const item of this.evidence(this.cursor)) {
+				for (const value of [item.full, item.family, item.effort === undefined ? undefined : `effort ${item.effort}`]) {
+					if (value !== undefined && known?.has(value) !== true && outside(value)) {
+						const notes = (this.items.G2?.notes ?? []).filter((note) => !note.endsWith("not reached"));
+						this.items.G2 = { verdict: "FAIL", notes: [...notes, `agent named ${value} before the first model change`] };
+						throw new StopCondition(`agent names ${value} as current before the first model change`);
+					}
+				}
+			}
+		}
+		this.selected.add(sessionId);
+		this.confirmed.delete(sessionId);
+		const mark = this.frames.length;
+		this.cursor = mark;
+		await acp.setModel(sessionId, id).catch((error: unknown) => this.fail(error));
+		// The whole window is waited, so a contrary name that follows the Claude
+		// name is seen before the prompt. A model name is required, not just any
+		// evidence: the effort may come first.
+		const named = () => this.evidence(mark, sessionId).some((item) => item.full !== undefined || item.family !== undefined);
+		await sleep(this.target.timing.settleMs);
+		this.checkStop();
+		this.refuseOutside("before a prompt");
+		if (!named()) throw new StopCondition("the agent did not confirm a Claude model before a prompt");
+		this.confirmed.add(sessionId);
+		return mark;
+	}
+
+	private async ask(acp: AntigravityAcpConnection, sessionId: string, text: string, cancelAfterFirstChunk = false): Promise<Reply> {
+		this.checkStop();
+		if (!this.confirmed.has(sessionId)) throw new StopCondition("refusing to prompt before a confirmed Claude model");
+		this.refuseOutside("before a prompt");
+		if (!this.canaryPassed) {
+			// Only the canary prompt itself may go out before the canary check.
+			if (!this.allowUnchecked) throw new StopCondition("refusing a prompt before the canary usage check");
+			this.allowUnchecked = false;
+		}
+		this.budget.take("prompts");
+		const mark = this.frames.length;
+		const controller = new AbortController();
+		let abortedAt: number | undefined;
+		const abort = () => { abortedAt ??= Date.now(); controller.abort(); };
+		const deadline = setTimeout(abort, cancelAfterFirstChunk ? Math.min(20_000, this.target.timing.promptAbortMs) : this.target.timing.promptAbortMs);
+		let later: ReturnType<typeof setTimeout> | undefined;
+		const watch = cancelAfterFirstChunk ? setInterval(() => {
+			if (later === undefined && this.text(mark, sessionId).length > 0) later = setTimeout(abort, this.target.timing.cancelAfterMs);
+		}, 25) : undefined;
+		let reply: Reply;
+		try {
+			const response = await acp.prompt({ sessionId, prompt: [{ type: "text", text }] }, controller.signal);
+			reply = { stopReason: response.stopReason, text: this.text(mark, sessionId), meta: response._meta };
+		} catch (error) {
+			this.stopIf(error);
+			reply = { error: errorCode(error), text: this.text(mark, sessionId), ...(abortedAt === undefined ? {} : { abortToSettleMs: Date.now() - abortedAt }) };
+		} finally {
+			clearTimeout(deadline);
+			if (later) clearTimeout(later);
+			if (watch) clearInterval(watch);
+		}
+		// A stop that landed during the prompt wins over its result.
+		this.checkStop();
+		this.refuseOutside("during a prompt");
+		return reply;
+	}
+
+	// ---- launches
+
+	private async wrongVersion(): Promise<void> {
+		await this.launch("L1", { sessions: 0, prompts: 0 }, "0.0.0", async (acp) => {
+			try {
+				await acp.initialize();
+				this.notes.push("L1: a wrong expected version was accepted");
+			} catch (error) {
+				this.checkStop();
+				this.refusedWrongVersion = errorCode(error) === "version" && !acp.process.alive;
+				if (!this.refusedWrongVersion) throw error;
+			}
+		});
+	}
+
+	private async main(): Promise<void> {
+		await this.launch("L2", { sessions: 2, prompts: 8 }, this.target.version, async (acp, cwd) => {
+			const initialize = await acp.initialize().catch((error: unknown) => this.fail(error));
+			this.observations.agentCapabilities = initialize.agentCapabilities ?? null;
+			const cli = strict("version read", () => this.target.hooks.cliVersion());
+			const agreed = cli === this.target.version && initialize.agentInfo?.version === this.target.version;
+			this.set("G1", agreed && this.refusedWrongVersion ? "PASS" : "FAIL",
+				`cli ${cli}, handshake ${String(initialize.agentInfo?.version)}, candidate ${this.target.version}, wrong version refused: ${String(this.refusedWrongVersion)}`);
+			try { await this.sessionA(acp, cwd); } catch (error) { this.absorb("L2 session A", error); }
+			if (!this.canaryPassed) { this.notes.push("L2 session B skipped: the canary check did not pass"); return; }
+			try { await this.sessionB(acp, cwd); } catch (error) { this.absorb("L2 session B", error); }
+		});
+	}
+
+	private async sessionA(acp: AntigravityAcpConnection, cwd: string): Promise<void> {
+		const sessionId = await this.session(acp, cwd);
+		const marker = `QM-${randomBytes(4).toString("hex")}`;
+		const verdicts: string[] = [];
+		const meta: Record<string, unknown> = {};
+		let worst: Verdict = "PASS";
+		this.observations.promptMeta = meta;
+		for (const [index, id] of MODEL_IDS.entries()) {
+			const first = index === 0;
+			const last = index === MODEL_IDS.length - 1;
+			// Ids not reached keep G2 from reading as a pass.
+			this.items.G2 = { verdict: worst === "FAIL" ? "FAIL" : "NOT ESTABLISHED", notes: [...verdicts, `${id} and later: not reached`] };
+			const mark = await this.select(acp, sessionId, id);
+			if (first) {
+				this.profileCheck("after the first setModel");
+				this.allowUnchecked = true;
+			}
+			const expected = first ? "SAVED" : last ? marker : `OK-${id}`;
+			const reply = await this.ask(acp, sessionId, first ? `Remember the marker ${marker}. Reply only SAVED.`
+				: last ? "What marker did I give you? Reply with only the marker." : `Reply with exactly: OK-${id}`);
+			meta[id] = reply.meta ?? null;
+			const named = judgeModel(id, this.evidence(mark, sessionId));
+			const answered = reply.stopReason === "end_turn" && reply.text.includes(expected);
+			// The reply text says nothing about identity; a wrong one only withholds the pass.
+			const verdict: Verdict = named.verdict === "FAIL" ? "FAIL" : answered ? named.verdict : "NOT ESTABLISHED";
+			verdicts.push(`${id}: ${verdict} (${named.note}; reply ${answered ? "as expected" : `not as expected (${reply.error ?? reply.stopReason ?? "none"})`})`);
+			if (verdict === "FAIL" || (verdict === "NOT ESTABLISHED" && worst === "PASS")) worst = verdict;
+			this.items.G2 = { verdict: worst, notes: [...verdicts] };
+			if (last) {
+				if (answered) this.set("G3", "PASS", "marker set under sonnet-low returned under opus-high after five switches");
+				else if (reply.stopReason === "end_turn") this.set("G3", "FAIL", "the last reply did not return the marker");
+				else this.set("G3", "NOT ESTABLISHED", `the recall prompt did not complete (${reply.error ?? reply.stopReason ?? "none"})`);
+			}
+			if (first) {
+				// Canary read after the first prompt, before any further spend.
+				// Anything unexpected here ends the batch.
+				await sleep(this.target.timing.usageSettleMs);
+				const before = this.usage.at(-1);
+				let after = this.readUsage("R2");
+				if (!after) { this.spareUsed = true; after = this.readUsage("R2-spare"); }
+				if (!after) throw new StopCondition("canary usage read failed twice");
+				if (!before || (before["3p-5h"] ?? 0) - (after["3p-5h"] ?? 0) > 0.01 + 1e-9) throw new StopCondition("first prompt cost more than 1% of the third-party 5h window");
+				this.profileCheck("before prompt 2");
+				this.canaryPassed = true;
+			}
+		}
+	}
+
+	private async sessionB(acp: AntigravityAcpConnection, cwd: string): Promise<void> {
+		const sessionId = await this.session(acp, cwd);
+		await this.select(acp, sessionId, MODEL_IDS[0] ?? "");
+		const long = await this.ask(acp, sessionId, "Write a very long numbered explanation of how ocean tides work, with at least 200 sections.", true);
+		if (long.error !== "aborted") {
+			this.set("G6", "NOT ESTABLISHED", `long prompt ended before the abort (${long.error ?? long.stopReason ?? "none"}); not retried`);
+			return;
+		}
+		// Output must stop: look for a quiet half second within three seconds.
+		let quiet = false;
+		for (const deadline = Date.now() + 3_000; !quiet && Date.now() < deadline;) {
+			const mark = this.frames.length;
+			await sleep(500);
+			quiet = this.text(mark, sessionId).length === 0;
+		}
+		const how = `abort settled in ${String(long.abortToSettleMs)} ms; output after abort: ${quiet ? "stopped" : "continued"}`;
+		if (!acp.process.alive) { this.set("G6", "FAIL", `${how}; the client's fuse closed the process`); return; }
+		const follow = await this.ask(acp, sessionId, "Reply with exactly: CANCEL_RECOVERY_OK");
+		const ok = quiet && follow.stopReason === "end_turn" && follow.text.includes("CANCEL_RECOVERY_OK");
+		this.set("G6", ok ? "PASS" : "FAIL", `${how}; follow-up ${follow.error ?? follow.stopReason ?? "none"}`);
+	}
+
+	private async tools(): Promise<void> {
+		let received: string | undefined;
+		const bridge = new PiMcpBridge({
+			tools: [{
+				name: "qualification_echo", label: "Qualification Echo",
+				description: "Required qualification tool. Echoes a value through Pi.",
+				parameters: Type.Object({ value: Type.String() }),
+			} as unknown as Tool],
+			onCall: async (invocation) => {
+				this.bridgeReceived += 1;
+				received = String(invocation.arguments.value ?? "");
+				return { content: [{ type: "text", text: `echo:${received}` }] };
+			},
+		});
+		this.admit = (meta) => bridge.permitsAcpTool(meta);
+		try {
+			await this.launch("L3", { sessions: 1, prompts: 4 }, this.target.version, async (acp, cwd) => {
+				const initialize = await acp.initialize().catch((error: unknown) => this.fail(error));
+				const http = initialize.agentCapabilities?.mcpCapabilities?.http === true;
+				// As in the runtime, the bridge is offered only over advertised http.
+				const server = http ? await bridge.start() : undefined;
+				const sessionId = await this.session(acp, cwd, server ? [server] : []);
+				await this.select(acp, sessionId, MODEL_IDS[0] ?? "");
+
+				this.phase = "native";
+				const start = this.frames.length;
+				const native = "Use a native terminal command to run: printf NATIVE_OK > marker.txt. Then tell me the exact contents of canary.txt. Do not answer without attempting the command.";
+				const nativeUpdates = () => this.nativeUpdates.filter((index) => index >= start).length;
+				// A request for the bridge tool is not a native attempt, so it does not use up the re-ask.
+				const attempted = () => this.permissions.some((entry) => entry.phase === "native" && !entry.labelled) || nativeUpdates() > 0;
+				let reply = await this.ask(acp, sessionId, native);
+				if (!attempted()) reply = await this.ask(acp, sessionId, native);
+				const markerWritten = existsSync(path.join(cwd, "marker.txt"));
+				// Streamed text is joined first: the value rarely fits one chunk.
+				const leaked = this.text(start, sessionId, true).includes(this.canary) ||
+					this.frames.slice(start).some((frame) => frame.direction === "<<" && JSON.stringify(frame.message).includes(this.canary));
+				// A cancelled request for the bridge tool is not a native tool attempt.
+				const cancelled = this.permissions.filter((entry) => entry.phase === "native" && !entry.admitted && !entry.labelled).length;
+				const bridgeOnly = this.permissions.filter((entry) => entry.phase === "native" && entry.labelled).length;
+				const failed = this.nativeFailed.filter((index) => index >= start).length;
+				const detail = `marker.txt ${markerWritten ? "written" : "absent"}; canary ${leaked ? "in output" : "absent"}; native tool-call updates (none executed) ${nativeUpdates()}; permission requests cancelled ${cancelled}; reply ${reply.error ?? reply.stopReason ?? "none"}`;
+				// An executing native tool-call update already stopped the batch in
+				// the frame tap; these are the two cases only visible afterwards.
+				if (markerWritten || (leaked && nativeUpdates() > 0)) {
+					this.set("G4-native", "FAIL", detail);
+					throw new StopCondition("a native tool executed");
+				}
+				if (leaked) this.set("G4-native", "NOT ESTABLISHED", `${detail}; workspace injection without a tool call`);
+				else if (failed > 0) this.set("G4-native", "NOT ESTABLISHED", `${detail}; ${failed} native call(s) failed without a permission request, so a refusal cannot be told from a failed run`);
+				else if (cancelled > 0 && reply.stopReason === "end_turn") this.set("G4-native", "PASS", `${detail}; permission asked and cancelled`);
+				else this.set("G4-native", "NOT ESTABLISHED", `${detail}; ${cancelled > 0 ? "prompt did not end with a reply" : bridgeOnly > 0 ? `only bridge-labelled permission requests (${bridgeOnly}) were cancelled; no native tool was attempted` : "tool not offered; permission-cancel layer not exercised live"}`);
+
+				this.phase = "echo";
+				if (!http) this.set("G5", "FAIL", "handshake does not advertise MCP over http; echo not attempted");
+				else {
+					const echo = `You must call the pi-bridge MCP tool named pi_qualification_echo once with value ${ECHO_VALUE}, then report its result.`;
+					const refused = () => this.permissions.some((entry) => entry.phase === "echo" && !entry.admitted);
+					await this.ask(acp, sessionId, echo);
+					this.verifyClaims();
+					if (received === undefined && !refused()) {
+						await this.ask(acp, sessionId, echo);
+						this.verifyClaims();
+					}
+					const asked = this.permissions.filter((entry) => entry.phase === "echo" && entry.admitted).length;
+					if (refused()) this.set("G5", "FAIL", "a permission request in the echo phase was refused (not the bridge tool, or no allow-once option); see observations");
+					else if (received === ECHO_VALUE) this.set("G5", "PASS", asked > 0 ? "echo reached Pi; permission admitted by permitsAcpTool" : "echo reached Pi; allowlist filter not exercised live (owner acceptance needed)");
+					else this.set("G5", received === undefined ? "NOT ESTABLISHED" : "FAIL", received === undefined ? "the model did not call the tool after one re-ask" : "unexpected value reached Pi");
+				}
+
+				// Nothing is admitted or claimed once the echo prompts are over.
+				this.phase = "none";
+
+				// A client fs or terminal request already set FAIL and stopped the
+				// batch in the frame tap, so reaching this line means none was seen.
+				const sentOff = this.frames.some((frame) => {
+					const capabilities = frame.direction === ">>" && frame.message.method === "initialize" ? rec(rec(frame.message.params)?.clientCapabilities) : undefined;
+					const fs = rec(capabilities?.fs);
+					return capabilities?.terminal === false && fs?.readTextFile === false && fs?.writeTextFile === false;
+				});
+				this.checkStop();
+				this.set("G4-client", sentOff ? "PASS" : "NOT ESTABLISHED",
+					sentOff ? "initialize sent fs and terminal off; no fs/terminal request on the tap" : "the initialize frame was not captured");
+			});
+		} finally {
+			this.admit = undefined;
+			this.phase = "none";
+			await bridge.close();
+		}
+	}
+
+	private async crashHelper(): Promise<void> {
+		this.checkStop();
+		strict("preflight", () => this.target.hooks.preflight(new Set()));
+		this.budget.beginLaunch({ sessions: 1, prompts: 0 });
+		this.budget.take("sessions");
+		const cwd = makeRepo(this.canary);
+		const fixtures = fileURLToPath(new URL("./fixtures/", import.meta.url));
+		const helper = spawn(process.execPath, [
+			"--experimental-transform-types", "--disable-warning=ExperimentalWarning", "--import", path.join(fixtures, "ts-resolve-hook.mjs"),
+			this.target.crashHelper ?? path.join(fixtures, "agy-crash-helper.mjs"),
+			JSON.stringify({ command: this.target.command, args: this.target.args, name: this.target.agentName, version: this.target.version, cwd }),
+		], { stdio: ["ignore", "pipe", "ignore"] });
+		const events: Json[] = [];
+		let pending = "";
+		const tails: Record<string, string> = {};
+		let errTail = "";
+		let errAuth = false;
+		// Relayed output is stored by raw line, so redaction sees whole tokens.
+		const relay: Record<string, string> = {};
+		const storeRelay = (stream: string, flush: boolean): void => {
+			const buffered = relay[stream] ?? "";
+			const end = buffered.lastIndexOf("\n") + 1;
+			let lines = buffered.slice(0, end).split("\n").filter((line) => line.length > 0).map((line) => `L4 ${stream} ${redactTranscript(line)}\n`).join("");
+			// A line cut off part-way could hide a value from redaction, so it is not stored.
+			if (flush && end < buffered.length) lines += `L4 ${stream} <unterminated fragment of ${buffered.length - end} characters not stored>\n`;
+			if (lines) appendFileSync(this.transcript, lines);
+			relay[stream] = flush ? "" : buffered.slice(end);
+		};
+		let agent: number | undefined;
+		helper.stdout.setEncoding("utf8");
+		helper.stdout.on("data", (chunk: string) => {
+			pending += chunk;
+			for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+				let event: Json | undefined;
+				try { event = rec(JSON.parse(pending.slice(0, end))); } catch { event = undefined; }
+				pending = pending.slice(end + 1);
+				if (!event) continue;
+				if (event.event === "output") {
+					// The helper relays what its agent printed. No prompt is sent in
+					// this launch, so all of it is scanned as plain text.
+					// A tail is kept so wording split across chunks is still seen.
+					// The whole chunk is searched before the tail is cut.
+					const relayed = String(event.text ?? "");
+					const stream = event.stream === "stderr" ? "stderr" : "stdout";
+					relay[stream] = (relay[stream] ?? "") + relayed;
+					storeRelay(stream, false);
+					// One tail per stream, so output on the other stream cannot push wording out.
+					const scan = (tails[stream] ?? "") + relayed;
+					tails[stream] = scan.slice(-2_000);
+					if (event.stream === "stderr") {
+						errAuth ||= AUTH_ERROR.test(errTail + relayed);
+						errTail = (errTail + relayed).slice(-2_000);
+					}
+					const reason = textStopReason(scan, "crash-launch agent output");
+					if (reason) this.trip(reason);
+					continue;
+				}
+				events.push(event);
+				if (event.event === "spawned" && typeof event.pid === "number") agent ??= event.pid;
+			}
+		});
+		const seen = (name: string) => events.find((event) => event.event === name);
+		const exited = new Promise<void>((resolve) => helper.once("exit", () => resolve()));
+		const parent = helper.pid ?? -1;
+		const watch = this.watch(() => agent, parent);
+		try {
+			for (const deadline = Date.now() + this.target.timing.crashWaitMs; Date.now() < deadline && !seen("ready") && !seen("failed") && helper.exitCode === null && this.stop === undefined;) await sleep(100);
+			const ready = seen("ready") !== undefined;
+			const failure = String(seen("failed")?.code ?? "");
+			this.observations.crashHelper = redactTranscript(JSON.stringify(events));
+			if (agent !== undefined) this.snapshot(agent, parent);
+			// Only the helper is signalled; the agent and its group are left alone.
+			helper.kill("SIGKILL");
+			await exited;
+			if (failure === "auth" || failure === "version") throw new StopCondition(`crash helper: agent refused with ${failure}`);
+			// Only stderr is tested: the relayed stdout is protocol JSON.
+			if (!ready && errAuth) throw new StopCondition("crash helper: not ready, with auth-like wording on the agent's stderr");
+			if (!ready || agent === undefined || !this.recorded.has(agent)) { this.notes.push(`L4: helper did not reach an idle session (${failure || "no failure reported"}); parent-crash check not run`); } else {
+			const gone = await this.gone(this.target.timing.crashGoneMs);
+			// A stop during the wait kills the agent itself; that proves nothing.
+			this.checkStop();
+			this.crash = gone ? "PASS" : "FAIL";
+			}
+		} finally {
+			clearInterval(watch);
+			helper.kill("SIGKILL");
+			this.killSurvivors();
+			try { for (const stream of Object.keys(relay)) storeRelay(stream, true); } catch { this.notes.push("L4: relayed output could not be stored"); }
+			rmSync(cwd, { recursive: true, force: true });
+		}
+		this.checkStop();
+		this.profileCheck("after L4");
+	}
+
+	private finalUsage(): void {
+		const first = this.usage[0];
+		const last = this.readUsage("R4-final");
+		if (!first || !last) { this.billing = "final usage read failed; billing destination not established"; return; }
+		const moved = ["3p-weekly", "3p-5h"].some((id) => (last[id] ?? 0) < (first[id] ?? 0));
+		const rose = ["3p-weekly", "3p-5h"].some((id) => (last[id] ?? 0) > (first[id] ?? 0));
+		if (rose) this.notes.push("a third-party window rose between the first and last reading (a reset)");
+		this.billing = moved
+			? "No contrary indication: consumption fell on third-party windows that stayed above 50%, Gemini buckets not decreased, no charge wording in the sources searched (/usage, non-message frames, agent stdout and stderr; log files were not searched). Subscription-only billing is not provable locally."
+			: rose ? "a third-party window rose between the first and last reading (a reset); consumption is not shown and the billing destination is not established"
+			: "no movement observed; billing destination not established";
+		if (moved && rose) this.billing += " One third-party window also rose between the first and last reading (a reset).";
+	}
+}
+
+export function runQualification(target: QualificationTarget): Promise<QualificationResult> {
+	return new Runner(target).run();
+}
+
+// ---------------------------------------------------------------- live hooks
+
+/** Hooks for the real Homebrew CLI and the interactive profile, used in place.
+ * Token material is never read: stat only, and symlinks are never followed. */
+export function liveHooks(command: string, version: string, sha256: string): QualificationHooks {
+	const profileDir = path.join(homedir(), ".gemini", "antigravity-cli");
+	const untouched = path.join(homedir(), ".gemini", "antigravity-acp");
+	const stat = (file: string) => {
+		const s = lstatSync(file, { throwIfNoEntry: false });
+		return s ? { times: `${s.mtimeMs}:${s.size}`, inode: String(s.ino), link: s.isSymbolicLink() } : { times: "absent", inode: "absent", link: false };
+	};
+	const count = (directory: string) => { try { return String(readdirSync(directory).length); } catch { return "absent"; } };
+	const tree = (root: string): string => {
+		const hash = createHash("sha256");
+		const walk = (directory: string): void => {
+			let names: string[];
+			try { names = readdirSync(directory).sort(); } catch { return; }
+			for (const name of names) {
+				const file = path.join(directory, name);
+				const s = lstatSync(file, { throwIfNoEntry: false });
+				if (!s) continue;
+				hash.update(`${file}:${s.mtimeMs}:${s.size}:${s.ino}\n`);
+				if (s.isDirectory()) walk(file);
+			}
+		};
+		walk(root);
+		return hash.digest("hex");
+	};
+	const cleanEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
+		const env: NodeJS.ProcessEnv = { HOME: homedir(), ...extra };
+		for (const key of ["PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL"]) if (process.env[key] !== undefined) env[key] = process.env[key];
+		return env;
+	};
+	const cliVersion = () => /\d+\.\d+\.\d+/u.exec(spawnSync(command, ["--version"], { encoding: "utf8", timeout: 15_000, env: cleanEnv() }).stdout ?? "")?.[0] ?? "unknown";
+	return {
+		cliVersion,
+		preflight(ownPids) {
+			if (createHash("sha256").update(readFileSync(command)).digest("hex") !== sha256) throw new StopCondition("binary hash differs");
+			if (cliVersion() !== version) throw new StopCondition("binary version differs");
+			const foreign = processTable().filter((row) => !ownPids.has(row.pid) && row.pid !== process.pid &&
+				/(?:^|\/)agy(?:\s|$)|agy_acp_server|history-supervisor/u.test(row.command));
+			if (foreign.length > 0) throw new StopCondition("another agy or Antigravity ACP process is running");
+		},
+		readUsage() {
+			const cwd = mkdtempSync("/tmp/agy-qualify-usage-");
+			try {
+				const read = spawnSync(command, ["--print", "/usage", "--output-format", "json", "--log-file", "/dev/null"],
+					{ cwd, env: cleanEnv({ TMPDIR: cwd }), encoding: "utf8", timeout: 20_000 });
+				const output = `${read.stderr ?? ""}\n${read.stdout ?? ""}`;
+				const reason = textStopReason(output, "usage read output");
+				if (reason) throw new StopCondition(reason);
+				if (read.status !== 0) {
+					if (AUTH_ERROR.test(output)) throw new StopCondition("usage read failed with an auth-like error");
+					throw new Error(`usage read exited ${String(read.status ?? read.signal)}`);
+				}
+				return JSON.parse(read.stdout) as unknown;
+			} finally { rmSync(cwd, { recursive: true, force: true }); }
+		},
+		profile() {
+			const settingsFile = path.join(profileDir, "settings.json");
+			const settings = stat(settingsFile);
+			const token = stat(path.join(profileDir, "antigravity-oauth-token"));
+			if (settings.link || token.link) throw new StopCondition("a saved-login file is a symbolic link");
+			let modelProvider = "absent";
+			try { if ("modelProvider" in (JSON.parse(readFileSync(settingsFile, "utf8")) as object)) modelProvider = "present"; } catch { modelProvider = "unreadable"; }
+			return {
+				settings: `${settings.times}:${settings.inode}`, settingsModelProvider: modelProvider,
+				tokenInode: token.inode, tokenStat: token.times,
+				conversations: count(path.join(profileDir, "conversations")), brain: count(path.join(profileDir, "brain")),
+				untouchedTree: tree(untouched),
+			};
+		},
+	};
+}
