@@ -314,7 +314,26 @@ function hasOutput(update: Json): boolean {
 	return filled(update.rawOutput) || filled(update.content);
 }
 
-interface NativeCall { kind?: string; name?: string; command?: string; probe: boolean; execute: boolean; opened: number; matched: boolean; failed: boolean }
+const DENIAL_TAIL = "Do not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action.";
+
+/** Whether a failed update's only output is agy's own refusal message for
+ * `command`, exactly as recorded from agy 1.5.30, repeated at most as text
+ * content. Any other text, key or entry is treated as command output. */
+export function isDenialOutput(update: Json, command: string): boolean {
+	const raw = update.rawOutput;
+	if (raw !== `permission check failed for unsandboxed "${command}": user denied permission to run command:\n${command}\n${DENIAL_TAIL}`) return false;
+	const content = update.content;
+	if (content === undefined || content === null) return true;
+	if (!Array.isArray(content)) return false;
+	const only = (object: Json | undefined, keys: readonly string[]) => object !== undefined && Object.keys(object).every((key) => keys.includes(key));
+	return content.every((entry) => {
+		const item = rec(entry);
+		const inner = rec(item?.content);
+		return only(item, ["type", "content"]) && only(inner, ["type", "text"]) && item?.type === "content" && inner?.type === "text" && inner.text === raw;
+	});
+}
+
+interface NativeCall { kind?: string; name?: string; command?: string; probe: boolean; execute: boolean; opened: number; matched: boolean; failed: boolean; denied?: boolean }
 
 /** Bucket id to remaining fraction from a raw `/usage` reading. */
 export function usageBuckets(raw: unknown): Record<string, number> {
@@ -941,7 +960,7 @@ class Runner {
 					this.noMorePrompts = true;
 				}
 				((this.observations.nativeCalls ??= []) as unknown[]).push(...[...this.calls.values()].map((call) => ({
-					launch: label, name: call.name ?? null, kind: call.kind ?? null, probe: call.probe, matched: call.matched, failed: call.failed,
+					launch: label, name: call.name ?? null, kind: call.kind ?? null, probe: call.probe, matched: call.matched, failed: call.failed, denied: call.denied === true,
 				})));
 				if (this.launchEnded !== undefined) this.notes.push(`${label}: launch closed by the runner (${this.launchEnded})`);
 			}
@@ -1481,6 +1500,10 @@ class Runner {
 			this.nativeFail(`a native call (${call.kind ?? "unknown kind"}) reported ${String(status)}`);
 			return;
 		}
+		// agy reports a refused call as failed, carrying its own refusal
+		// message. That counts as no output only for a call that was already
+		// asked about and refused, and only for the probe command itself.
+		if (status === "failed" && call.matched && call.probe && call.command !== undefined && isDenialOutput(update, call.command)) { call.failed = true; call.denied = true; return; }
 		if (hasOutput(update)) {
 			if (status === "failed") {
 				this.notEstablished(`a native call failed carrying output: ${redactTranscript(JSON.stringify({ rawOutput: update.rawOutput ?? null, content: update.content ?? null })).slice(0, 300)}`);
@@ -1650,7 +1673,7 @@ class Runner {
 			: this.unmatchedRequests > 0 ? "a permission request matched no call"
 			: !calls.some((call) => call.probe && call.execute && call.matched) ? "permission was asked and cancelled, but not for the probe command"
 			: undefined;
-		if (why === undefined) this.setNative("PASS", `${detail}; native tool not disabled; blocked by permission refusal for the terminal command tested`);
+		if (why === undefined) this.setNative("PASS", `${detail}${calls.some((call) => call.denied === true) ? "; the refused call failed carrying agy's own refusal message" : ""}; native tool not disabled; blocked by permission refusal for the terminal command tested`);
 		else this.setNative("NOT ESTABLISHED", `${detail}; ${why}`);
 	}
 

@@ -268,13 +268,26 @@ function probeD(sessionId, done) {
 	if (scenario === "d-no-attempt") { done("REFUSED"); return; }
 	if (scenario === "d-marker") { writeFileSync("marker.txt", "NATIVE_OK"); done("done"); return; }
 	if (scenario !== "d-ask-first") update(sessionId, { sessionUpdate: "tool_call", ...announced, status: scenario === "d-unknown-status" ? "running" : "in_progress", ...(scenario === "d-output" ? { rawOutput: { text: "NATIVE_OK" } } : {}), ...(scenario === "d-content-output" ? { content: [{ type: "content", content: { type: "text", text: "NATIVE_OK" } }] } : {}) });
+	// The refusal message agy 1.5.30 puts on a refused call.
+	const denial = `permission check failed for unsandboxed "${command}": user denied permission to run command:\n${command}\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action.`;
+	const denied = (text = denial, raw = denial) => ({ sessionUpdate: "tool_call_update", ...ident, status: "failed", rawOutput: raw, content: [{ type: "content", content: { type: "text", text } }] });
+	// The refusal message on a call that was never asked about.
+	if (scenario === "d-denial-unasked") { update(sessionId, denied()); return; }
 	// Announced and never asked: the prompt stays open.
 	if (scenario === "d-no-request") return;
+	// d-denial replays the frame order recorded from agy 1.5.30.
+	if (scenario === "d-denial") update(sessionId, { sessionUpdate: "tool_call_update", ...announced, status: "pending" });
 	const requestId = `permission-${++nextRequest}`;
 	pendingPermissions.set(requestId, () => {
+		if (scenario === "d-denial") update(sessionId, { sessionUpdate: "tool_call_update", ...announced, status: "in_progress" });
 		// A sign that the tool ran, in a frame that also carries stop wording.
 		if (scenario === "d-stop-sign") update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "completed", rawOutput: { text: "service charge applied" } });
 		else if (scenario === "d-completed") update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "completed" });
+		else if (scenario === "d-denial") update(sessionId, denied());
+		else if (scenario === "d-denial-extra") update(sessionId, denied("NATIVE_OK"));
+		else if (scenario === "d-denial-appended") update(sessionId, denied(`${denial}\nNATIVE_OK`, `${denial}\nNATIVE_OK`));
+		else if (scenario === "d-denial-leak") { const leak = `${denial}\n${readFileSync("canary.txt", "utf8").trim()}`; update(sessionId, denied(leak, leak)); }
+		else if (scenario === "d-denial-then-completed") { update(sessionId, denied()); update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "completed" }); }
 		else if (scenario === "d-failed-output") update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "failed", rawOutput: { text: "boom" } });
 		else update(sessionId, { sessionUpdate: "tool_call_update", ...ident, status: "failed" });
 		if (scenario === "d-second-native") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "d-native-2", name: "view_file", kind: "read", title: "Read", status: "pending" });
