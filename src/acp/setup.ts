@@ -93,17 +93,17 @@ export interface RuntimeUpdateStatus {
 }
 
 /** Explicit deployment entry point. No network or model calls at Pi startup.
- * Hash and sizes were verified against Google's signed 1.2.1 macOS artifacts.
+ * Hash and sizes were verified against Google's signed 1.5.2 macOS artifacts.
  * Updates require a reviewed source change plus live boundary qualification. */
 export function qualifiedRuntime(key = platformKey()): ResolvedRuntimeRelease {
 	if (key !== "darwin-aarch64") throw new Error(`Antigravity ACP platform not qualified: ${key}`);
 	return {
-		version: "1.2.1", platform: key,
-		archive: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.2.1-darwin-arm64.zip",
-		archiveSha256: "0fab9938812e6b32b3b543e65e4f3a0025ceef755413db13542d9a9b81ea803c",
-		archiveBytes: 111725488,
-		binaryName: "agy_acp_server.par", binaryBytes: 276920768,
-		harnessName: "localharness_external", harnessBytes: 120663872,
+		version: "1.5.2", platform: key,
+		archive: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.2-darwin-arm64.zip",
+		archiveSha256: "123a16d5c40a8ac99e20f01a62b68dd860fd96b1c528dfb8eaa37ca8733d4845",
+		archiveBytes: 100309778,
+		binaryName: "agy_acp_server.par", binaryBytes: 179921328,
+		harnessName: "localharness_external", harnessBytes: 129208672,
 		args: [],
 	};
 }

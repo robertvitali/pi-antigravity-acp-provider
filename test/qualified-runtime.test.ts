@@ -7,10 +7,12 @@ import { agyCliLaunch, qualifiedRuntime, installQualifiedRuntime, resolveQualifi
 describe("qualified subscription runtime", () => {
  it("selects the verified Google release independently of upstream rolling manifests", () => {
   const release = qualifiedRuntime("darwin-aarch64");
-  expect(release.version).toBe("1.2.1");
-  expect(release.archiveSha256).toBe("0fab9938812e6b32b3b543e65e4f3a0025ceef755413db13542d9a9b81ea803c");
-  expect(release.archiveBytes).toBe(111725488);
-  expect(new URL(release.archive).hostname).toBe("dl.google.com");
+  expect(release.version).toBe("1.5.2");
+  expect(release.archiveSha256).toBe("123a16d5c40a8ac99e20f01a62b68dd860fd96b1c528dfb8eaa37ca8733d4845");
+  expect(release.archiveBytes).toBe(100309778);
+  expect(release.binaryBytes).toBe(179921328);
+  expect(release.harnessBytes).toBe(129208672);
+  expect(release.archive).toBe("https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.2-darwin-arm64.zip");
  });
  it("fails closed on unqualified platforms", () => {
   expect(() => qualifiedRuntime("linux-x86_64")).toThrow(/not qualified/);
@@ -46,6 +48,31 @@ it("refuses an installed unqualified newer release without downloading", async (
  try {
   await expect(installQualifiedRuntime()).rejects.toThrow(/unqualified newer runtime/);
   expect(fetchMock).not.toHaveBeenCalled();
+ } finally { homeMock.mockRestore(); vi.unstubAllGlobals(); fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+it("upgrades past an older managed install and never resolves it as qualified", async () => {
+ const home = fs.mkdtempSync(path.join(os.tmpdir(), "acp-older-"));
+ const root = path.join(home, ".local/opt/agy-acp");
+ const older = path.join(root, "versions", "older");
+ fs.mkdirSync(older, { recursive: true });
+ fs.writeFileSync(path.join(older, "agy_acp_server.par"), "fake", { mode: 0o700 });
+ const record = JSON.stringify({
+  version: "1.2.1", platform: "darwin-aarch64", archiveSha256: "older",
+  binaryName: "agy_acp_server.par", binaryBytes: 4, harnessName: "localharness_external"
+ });
+ fs.writeFileSync(path.join(older, "install-integrity.json"), record);
+ fs.symlinkSync(path.join("versions", "older"), path.join(root, "current"), "dir");
+ const homeMock = vi.spyOn(os, "homedir").mockReturnValue(home);
+ const fetchMock = vi.fn().mockRejectedValue(new Error("offline")); vi.stubGlobal("fetch", fetchMock);
+ try {
+  expect(() => resolveQualifiedRuntime()).toThrow(/qualified runtime is not installed/);
+  await expect(installQualifiedRuntime()).rejects.toThrow(/setup failed: offline/);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(fetchMock.mock.calls[0]?.[0]).toBe(qualifiedRuntime("darwin-aarch64").archive);
+  // A failed upgrade leaves the older install and its pointer untouched.
+  expect(fs.readFileSync(path.join(root, "current", "install-integrity.json"), "utf8")).toBe(record);
+  expect(fs.readdirSync(path.join(root, "versions")).filter((name) => !name.startsWith("."))).toEqual(["older"]);
  } finally { homeMock.mockRestore(); vi.unstubAllGlobals(); fs.rmSync(home, { recursive: true, force: true }); }
 });
 
