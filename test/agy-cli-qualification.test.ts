@@ -298,6 +298,26 @@ describe("agy CLI qualification runner (offline dry run)", () => {
 		} finally { rmSync(directory, { recursive: true, force: true }); }
 	}, 120_000);
 
+	it("does not stop on Gemini readings that vary within the jitter allowance", async () => {
+		// The idle readings recorded from agy 1.5.31, in the order that stopped a live run.
+		const reading = (weekly: number, fiveHour: number, thirdParty: number) => ({ command: { data: { groups: [
+			{ name: "Gemini Models", buckets: [{ id: "gemini-weekly", remaining_fraction: weekly }, { id: "gemini-5h", remaining_fraction: fiveHour }] },
+			{ name: "Claude and GPT models", buckets: [{ id: "3p-weekly", remaining_fraction: thirdParty }, { id: "3p-5h", remaining_fraction: thirdParty }] },
+		] } } });
+		const result = await runQualification(fakeTarget("ok", { readings: [reading(0.36519, 0.8908, 1), reading(0.35892, 0.89971, 0.999), reading(0.36061, 0.89289, 0.99)] }));
+		expect(result.stop).toBeUndefined();
+		// One note per bucket, however often it read lower.
+		expect(result.notes.filter((note) => note.startsWith("Gemini bucket gemini-weekly read lower than an earlier reading"))).toHaveLength(1);
+		expect(result.billing).toContain("no Gemini bucket more than 2 points below its highest earlier reading");
+	}, 120_000);
+
+	it("stops when small Gemini decreases add up past the allowance", async () => {
+		const result = await runQualification(fakeTarget("ok", { readings: [usage(1, 0.5), usage(0.999, 0.485), usage(0.99, 0.475)] }));
+		expect(result.stop).toBe("Gemini bucket gemini-weekly decreased");
+		// The second reading (1.5 points down) was accepted; the third stopped.
+		expect(result.used.usageReads).toBe(3);
+	}, 120_000);
+
 	it("stops when the guide command's help text carries a notice the recorded text does not", async () => {
 		const result = await runQualification(fakeTarget("guide-notice"));
 		expect(result.stop).toBe("charge wording in a non-message frame");

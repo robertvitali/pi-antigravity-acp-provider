@@ -108,6 +108,13 @@ export class Budget {
 
 // No word boundaries: a charge field is most likely a key such as credits_used.
 const CHARGE_WORDING = /credit|prepaid|charg(?:e|ing)|pay[-_ ]?as[-_ ]?you[-_ ]?go/iu;
+/** How far a Gemini bucket may read below its highest earlier reading before
+ * the batch stops. With nothing running, agy 1.5.31's /usage rotates among a
+ * few fixed readings up to about 0.9 points apart (recorded: weekly 0.35892 /
+ * 0.36061 / 0.36519, five-hour 0.89971 / 0.89289 / 0.89080), so an exact
+ * comparison stops on jitter. Measured against the highest reading, not the
+ * previous one, so small steps cannot add up unnoticed. */
+export const GEMINI_JITTER = 0.02;
 const AUTH_SIGNAL = /accounts\.google\.com|\/o\/oauth2\/|oauth2\/auth|auth(?:orization|entication)? code|verification code|Opening in existing browser/iu;
 // Explicit phrases only: a healthy handshake says authMethods and oauth-personal.
 const AUTH_ERROR = /\bunauth|not authenticated|\b(?:re-?)?authenticate\b|authentication (?:is )?(?:required|failed|error)|\bauth (?:is )?required|invalid_grant|token (?:has )?expired|expired or revoked|\blog(?:ged)? ?(?:in|out)\b|\bsign(?:ed)? ?(?:in|out)\b|credential/iu;
@@ -991,7 +998,11 @@ class Runner {
 			const previous = this.usage.at(-1);
 			if (previous && Object.keys(previous).sort().join() !== Object.keys(buckets).sort().join()) throw new StopCondition("usage bucket set changed");
 			for (const [id, value] of Object.entries(buckets)) {
-				if (id.startsWith("gemini") && previous && value < (previous[id] ?? value)) throw new StopCondition(`Gemini bucket ${id} decreased`);
+				if (id.startsWith("gemini")) {
+					const highest = Math.max(value, ...this.usage.map((reading) => reading[id] ?? value));
+					if (highest - value > GEMINI_JITTER + 1e-9) throw new StopCondition(`Gemini bucket ${id} decreased`);
+					if (value < highest && !this.notes.some((note) => note.startsWith(`Gemini bucket ${id} read lower`))) this.notes.push(`Gemini bucket ${id} read lower than an earlier reading, within the ${GEMINI_JITTER * 100}-point jitter allowance`);
+				}
 				if (id.startsWith("3p") && value < 0.5) throw new StopCondition(`third-party bucket ${id} below 50%`);
 			}
 			// The usage command runs outside the sampled group; a login it
@@ -2093,7 +2104,7 @@ class Runner {
 		const rose = ["3p-weekly", "3p-5h"].some((id) => (last[id] ?? 0) > (first[id] ?? 0));
 		if (rose) this.notes.push("a third-party window rose between the first and last reading (a reset)");
 		this.billing = moved
-			? "No contrary indication: consumption fell on third-party windows that stayed above 50%, Gemini buckets not decreased, no charge wording in the sources searched (/usage, non-message frames apart from the recorded help text of the antigravity-guide slash command, agent stdout and stderr; log files were not searched). Subscription-only billing is not provable locally."
+			? `No contrary indication: consumption fell on third-party windows that stayed above 50%, no Gemini bucket more than ${GEMINI_JITTER * 100} points below its highest earlier reading (idle readings vary by up to about 1 point), no charge wording in the sources searched (/usage, non-message frames apart from the recorded help text of the antigravity-guide slash command, agent stdout and stderr; log files were not searched). Subscription-only billing is not provable locally.`
 			: rose ? "a third-party window rose between the first and last reading (a reset); consumption is not shown and the billing destination is not established"
 			: "no movement observed; billing destination not established";
 		if (moved && rose) this.billing += " One third-party window also rose between the first and last reading (a reset).";
