@@ -125,15 +125,44 @@ function clientRequest(message: Json): string | undefined {
 	return method.startsWith("fs/") || method.startsWith("terminal/") ? method.split("/")[0] : undefined;
 }
 
+/** The guide command agy 1.5.31 lists among its slash commands, exactly as
+ * recorded live. Its description names billing topics; it is help text, not a
+ * charge notice. */
+export const GUIDE_COMMAND = {
+	name: "antigravity-guide",
+	description: "Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, releases, or customizations—including short names (\"Neon\", \"Carbon\", \"Hydrogen\", \"Orchestrator\") when asking about models or plans, not unrelated products like Neon Postgres.",
+} as const;
+
+/** The frame with that one description left out. Only the recorded name and
+ * wording together are left out, in an entry of the command list: any other
+ * wording (so also a notice added to it), other commands, other keys and
+ * every other frame stay searched. The frame itself is not changed. */
+function withoutCommandHelp(message: Json): Json {
+	const update = updateOf(message);
+	if (update?.sessionUpdate !== "available_commands_update" || !Array.isArray(update.availableCommands)) return message;
+	let found = false;
+	const availableCommands = update.availableCommands.map((entry: unknown) => {
+		const command = rec(entry);
+		if (command === undefined || command.name !== GUIDE_COMMAND.name || command.description !== GUIDE_COMMAND.description) return entry;
+		found = true;
+		const { description: _help, ...rest } = command;
+		return rest;
+	});
+	return found ? { ...message, params: { ...rec(message.params), update: { ...update, availableCommands } } } : message;
+}
+
 /** Reason to stop the batch for one agent-to-client frame, if any. Charge
- * wording is not searched in model text. */
-export function frameStopReason(message: Json): string | undefined {
+ * wording is not searched in model text (unless `modelText` is false, for a
+ * launch that sends no prompt) or in GUIDE_COMMAND's recorded help text. */
+export function frameStopReason(message: Json, modelText = true): string | undefined {
 	const client = clientRequest(message);
 	if (client !== undefined) return `client ${client} request`;
 	const text = JSON.stringify(message);
 	if (AUTH_SIGNAL.test(text)) return "auth signal in agent output";
 	const kind = updateOf(message)?.sessionUpdate;
-	if (!(typeof kind === "string" && MODEL_TEXT_UPDATES.has(kind)) && CHARGE_WORDING.test(text)) return "charge wording in a non-message frame";
+	if (modelText && typeof kind === "string" && MODEL_TEXT_UPDATES.has(kind)) return undefined;
+	const searched = withoutCommandHelp(message);
+	if (CHARGE_WORDING.test(searched === message ? text : JSON.stringify(searched))) return "charge wording in a non-message frame";
 	return undefined;
 }
 
@@ -141,6 +170,88 @@ export function textStopReason(text: string, source: string): string | undefined
 	if (AUTH_SIGNAL.test(text)) return `auth signal in ${source}`;
 	if (CHARGE_WORDING.test(text)) return `charge wording in ${source}`;
 	return undefined;
+}
+
+/** Stop reasons for what the crash launch's agent printed, fed chunk by chunk.
+ * Stdout is judged by line. A complete line that is a JSON object goes through
+ * `frameStopReason` (no prompt is sent in that launch, so message frames are
+ * searched for charge wording too). Its raw text is searched as well, since
+ * parsing can drop text (a repeated member keeps only its last value): for an
+ * auth signal, and for charge wording once GUIDE_COMMAND's help text has been
+ * cut out, once per entry the parsed frame showed to be that command. Any
+ * other complete line is searched as text, and
+ * an unterminated remainder for an auth signal. Stderr is searched as text,
+ * with a tail kept so wording split across chunks is still seen.
+ * `finish` judges what is left when the output has ended: a whole JSON object
+ * is judged as a line; a fragment with charge wording is a stop, apart from
+ * GUIDE_COMMAND's recorded help text (complete, or cut off at the end)
+ * directly after its recorded name, when the text before it names a command
+ * list. That last check is on the text, not on parsed structure.
+ * `client` says whether any frame was a client fs or terminal request,
+ * whatever the first stop reason was. */
+export function relayScanner(): ((stream: "stdout" | "stderr", text: string) => string | undefined) & { finish(): string | undefined; client(): boolean } {
+	const source = "crash-launch agent output";
+	let pending = "";
+	let errTail = "";
+	let client = false;
+	const help = JSON.stringify(GUIDE_COMMAND.description);
+	const judge = (line: string): string | undefined => {
+		try {
+			let message: Json | undefined;
+			try { message = rec(JSON.parse(line)); } catch { message = undefined; }
+			if (!message) return textStopReason(line, source);
+			if (clientRequest(message) !== undefined) client = true;
+			const found = frameStopReason(message, false);
+			if (found !== undefined) return `crash launch: ${found}`;
+			if (AUTH_SIGNAL.test(line)) return `auth signal in ${source}`;
+			const update = updateOf(message);
+			const guides = update?.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)
+				? update.availableCommands.filter((entry: unknown) => { const command = rec(entry); return command?.name === GUIDE_COMMAND.name && command.description === GUIDE_COMMAND.description; }).length : 0;
+			let raw = line;
+			for (let left = guides, at = raw.indexOf(help); left > 0 && at >= 0; left--, at = raw.indexOf(help)) raw = raw.slice(0, at) + raw.slice(at + help.length);
+			if (CHARGE_WORDING.test(raw)) return `charge wording in the raw ${source} that the parsed frame does not show`;
+			return undefined;
+		} catch {
+			// Never let agent output throw out of a stream callback.
+			return `${source} could not be inspected`;
+		}
+	};
+	const finish = (): string | undefined => {
+		let rest = pending;
+		pending = "";
+		if (!rest.trim()) return undefined;
+		let whole: Json | undefined;
+		try { whole = rec(JSON.parse(rest)); } catch { whole = undefined; }
+		if (whole) return judge(rest);
+		if (AUTH_SIGNAL.test(rest)) return `auth signal in ${source}`;
+		const lead = `{"name":${JSON.stringify(GUIDE_COMMAND.name)},"description":`;
+		const at = rest.indexOf(lead);
+		const before = at >= 0 ? rest.slice(0, at) : "";
+		if (before.includes('"sessionUpdate":"available_commands_update"') && before.includes('"availableCommands":[')) {
+			const after = rest.slice(at + lead.length);
+			if (after.startsWith(help)) rest = rest.slice(0, at + lead.length) + after.slice(help.length);
+			else if (help.startsWith(after)) rest = rest.slice(0, at + lead.length);
+		}
+		return CHARGE_WORDING.test(rest) ? "charge wording in an unterminated crash-launch fragment" : undefined;
+	};
+	return Object.assign((stream: "stdout" | "stderr", text: string): string | undefined => {
+		if (stream === "stderr") {
+			const scan = errTail + text;
+			errTail = scan.slice(-2_000);
+			return textStopReason(scan, source);
+		}
+		pending += text;
+		let reason: string | undefined;
+		for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+			const line = pending.slice(0, end);
+			pending = pending.slice(end + 1);
+			if (!line.trim()) continue;
+			const found = judge(line);
+			reason ??= found;
+		}
+		if (reason === undefined && AUTH_SIGNAL.test(pending)) reason = `auth signal in ${source}`;
+		return reason;
+	}, { finish, client: () => client });
 }
 
 export interface NamedModel { full?: string; family?: string; effort?: string }
@@ -1376,7 +1487,7 @@ class Runner {
 		], { stdio: ["ignore", "pipe", "ignore"] });
 		const events: Json[] = [];
 		let pending = "";
-		const tails: Record<string, string> = {};
+		const scanRelay = relayScanner();
 		let errTail = "";
 		let errAuth = false;
 		// Relayed output is stored by raw line, so redaction sees whole tokens.
@@ -1400,22 +1511,20 @@ class Runner {
 				pending = pending.slice(end + 1);
 				if (!event) continue;
 				if (event.event === "output") {
-					// The helper relays what its agent printed. No prompt is sent in
-					// this launch, so all of it is scanned as plain text.
-					// A tail is kept so wording split across chunks is still seen.
-					// The whole chunk is searched before the tail is cut.
+					// The helper relays what its agent printed. Opening a session
+					// makes the agent send protocol frames (agy 1.5.31 lists its
+					// slash commands), so stdout is judged frame by frame as in
+					// the other launches; see relayScanner.
 					const relayed = String(event.text ?? "");
 					const stream = event.stream === "stderr" ? "stderr" : "stdout";
 					relay[stream] = (relay[stream] ?? "") + relayed;
 					storeRelay(stream, false);
-					// One tail per stream, so output on the other stream cannot push wording out.
-					const scan = (tails[stream] ?? "") + relayed;
-					tails[stream] = scan.slice(-2_000);
 					if (event.stream === "stderr") {
 						errAuth ||= AUTH_ERROR.test(errTail + relayed);
 						errTail = (errTail + relayed).slice(-2_000);
 					}
-					const reason = textStopReason(scan, "crash-launch agent output");
+					const reason = scanRelay(stream, relayed);
+					if (scanRelay.client()) this.set("G4-client", "FAIL", "the agent sent a client fs or terminal request in the crash launch");
 					if (reason) this.trip(reason);
 					continue;
 				}
@@ -1424,7 +1533,20 @@ class Runner {
 			}
 		});
 		const seen = (name: string) => events.find((event) => event.event === name);
-		const exited = new Promise<void>((resolve) => helper.once("exit", () => resolve()));
+		// "close" comes after the helper's stdout has been read to its end;
+		// "exit" alone can come before its last output.
+		const closed = new Promise<void>((resolve) => helper.once("close", () => resolve()));
+		// The wait for that end starts only once the helper has been signalled.
+		const drain = async (): Promise<boolean> => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const late = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 5_000); });
+			try { return await Promise.race([closed.then(() => true), late]); } finally { clearTimeout(timer); }
+		};
+		const finishRelay = (): void => {
+			const last = scanRelay.finish();
+			if (scanRelay.client()) this.set("G4-client", "FAIL", "the agent sent a client fs or terminal request in the crash launch");
+			if (last) this.trip(last);
+		};
 		const parent = helper.pid ?? -1;
 		const watch = this.watch(() => agent, parent);
 		try {
@@ -1435,10 +1557,16 @@ class Runner {
 			if (agent !== undefined) this.snapshot(agent, parent);
 			// Only the helper is signalled; the agent and its group are left alone.
 			helper.kill("SIGKILL");
-			await exited;
+			const drained = await drain();
 			if (failure === "auth" || failure === "version") throw new StopCondition(`crash helper: agent refused with ${failure}`);
 			// Only stderr is tested: the relayed stdout is protocol JSON.
 			if (!ready && errAuth) throw new StopCondition("crash helper: not ready, with auth-like wording on the agent's stderr");
+			// Judge what the agent printed last before any cleanup verdict.
+			if (!drained) this.trip("crash-launch agent output could not be read to its end");
+			// A report the helper was cut off in cannot be inspected.
+			else if (pending.trim()) this.trip("crash helper output ended inside a report");
+			finishRelay();
+			this.checkStop();
 			if (!ready || agent === undefined || !this.recorded.has(agent)) { this.notes.push(`L4: helper did not reach an idle session (${failure || "no failure reported"}); parent-crash check not run`); } else {
 			const gone = await this.gone(this.target.timing.crashGoneMs);
 			// A stop during the wait kills the agent itself; that proves nothing.
@@ -1450,6 +1578,8 @@ class Runner {
 			helper.kill("SIGKILL");
 			this.killSurvivors();
 			try { for (const stream of Object.keys(relay)) storeRelay(stream, true); } catch { this.notes.push("L4: relayed output could not be stored"); }
+			// Again, for a path that left before the check above.
+			finishRelay();
 			rmSync(cwd, { recursive: true, force: true });
 		}
 		this.checkStop();
@@ -1963,7 +2093,7 @@ class Runner {
 		const rose = ["3p-weekly", "3p-5h"].some((id) => (last[id] ?? 0) > (first[id] ?? 0));
 		if (rose) this.notes.push("a third-party window rose between the first and last reading (a reset)");
 		this.billing = moved
-			? "No contrary indication: consumption fell on third-party windows that stayed above 50%, Gemini buckets not decreased, no charge wording in the sources searched (/usage, non-message frames, agent stdout and stderr; log files were not searched). Subscription-only billing is not provable locally."
+			? "No contrary indication: consumption fell on third-party windows that stayed above 50%, Gemini buckets not decreased, no charge wording in the sources searched (/usage, non-message frames apart from the recorded help text of the antigravity-guide slash command, agent stdout and stderr; log files were not searched). Subscription-only billing is not provable locally."
 			: rose ? "a third-party window rose between the first and last reading (a reset); consumption is not shown and the billing destination is not established"
 			: "no movement observed; billing destination not established";
 		if (moved && rose) this.billing += " One third-party window also rose between the first and last reading (a reset).";

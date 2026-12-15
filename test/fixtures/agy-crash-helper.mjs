@@ -12,6 +12,7 @@ for (const key of ["command", "name", "version", "cwd"]) {
 if (!Array.isArray(config.args) || config.args.some((value) => typeof value !== "string")) throw new Error("crash helper config needs args");
 
 const { AntigravityAcpConnection } = await import("../../src/acp/connection.ts");
+const { StringDecoder } = await import("node:string_decoder");
 
 const report = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let connection;
@@ -27,9 +28,15 @@ try {
 	// recorded id even if the helper dies early.
 	report({ event: "spawned", pid: connection.process.pid ?? null });
 	// Relay what the agent prints so the runner can scan it for auth or
-	// charge signals; no prompt is sent here, so there is no model text.
+	// charge signals. No prompt is sent here, but opening the session still
+	// makes the agent send protocol frames; the runner judges those by frame.
+	// Decoded per stream, so a character split across two reads stays whole.
 	for (const stream of ["stdout", "stderr"]) {
-		connection.process.child[stream].on("data", (chunk) => report({ event: "output", stream, text: String(chunk) }));
+		const decoder = new StringDecoder("utf8");
+		connection.process.child[stream].on("data", (chunk) => {
+			const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+			if (text) report({ event: "output", stream, text });
+		});
 	}
 	const initialize = await connection.initialize();
 	const session = await connection.newSession(config.cwd);

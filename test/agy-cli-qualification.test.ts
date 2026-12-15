@@ -6,8 +6,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { agyCliLaunch } from "../src/acp/setup.js";
 import {
-	Budget, CAPS, CAPS_D, MODEL_IDS, StopCondition, frameStopReason, isCliBridgeCall, isDenialOutput, isProbe, judgeModel, liveHooks, modelEvidence, readLaunchLogs, redactTranscript, runQualification, toolPermissionOf,
-	stillAlive, stillRecorded, textStopReason, unapprovedModel, usageBuckets,
+	Budget, CAPS, CAPS_D, GUIDE_COMMAND, MODEL_IDS, StopCondition, frameStopReason, isCliBridgeCall, isDenialOutput, isProbe, judgeModel, liveHooks, modelEvidence, readLaunchLogs, redactTranscript, runQualification, toolPermissionOf,
+	relayScanner, stillAlive, stillRecorded, textStopReason, unapprovedModel, usageBuckets,
 	type QualificationHooks, type QualificationTarget,
 } from "./agy-cli-qualification.js";
 
@@ -263,6 +263,44 @@ describe("agy CLI qualification runner (offline dry run)", () => {
 	it("stops on charge wording at the start of a long stderr write", async () => {
 		const result = await runQualification(fakeTarget("long-stderr"));
 		expect(result.stop).toBe("charge wording in stderr");
+		expect(result.used.prompts).toBe(0);
+	}, 90_000);
+
+	it("accepts the guide command when a read splits its dash, in the crash launch too", async () => {
+		const result = await runQualification(fakeTarget("guide-split"));
+		expect(result.stop).toBeUndefined();
+		expect(result.items.G7?.verdict).toBe("PASS");
+	}, 120_000);
+
+	it("stops on a notice the crash launch's agent printed last with no line end", async () => {
+		const result = await runQualification(fakeTarget("crash-fragment"));
+		expect(result.stop).toBe("charge wording in an unterminated crash-launch fragment");
+		expect(result.items.G7?.verdict).toBe("NOT ESTABLISHED");
+	}, 120_000);
+
+	it("does not count session start-up against the wait for the crash helper's output to end", async () => {
+		const result = await runQualification(fakeTarget("slow-ready"));
+		expect(result.stop).toBeUndefined();
+		expect(result.items.G7?.verdict).toBe("PASS");
+	}, 120_000);
+
+	it("stops when the crash helper's output ends inside a report", async () => {
+		const directory = mkdtempSync(path.join(tmpdir(), "agy-cut-helper-"));
+		const helper = path.join(directory, "helper.mjs");
+		writeFileSync(helper, [
+			'process.stdout.write(JSON.stringify({ event: "ready", pid: null }) + "\\n" + \'{"event":"output","stream":"stdout","text":"AI cre\');',
+			"setInterval(() => undefined, 60_000);",
+		].join("\n"));
+		try {
+			const result = await runQualification(fakeTarget("ok", { crashHelper: helper }));
+			expect(result.stop).toBe("crash helper output ended inside a report");
+			expect(result.items.G7?.verdict).toBe("NOT ESTABLISHED");
+		} finally { rmSync(directory, { recursive: true, force: true }); }
+	}, 120_000);
+
+	it("stops when the guide command's help text carries a notice the recorded text does not", async () => {
+		const result = await runQualification(fakeTarget("guide-notice"));
+		expect(result.stop).toBe("charge wording in a non-message frame");
 		expect(result.used.prompts).toBe(0);
 	}, 90_000);
 
@@ -1057,6 +1095,28 @@ describe("agy CLI qualification rules", () => {
 		expect(frameStopReason(update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Open https://accounts.google.com/o/oauth2/v2/auth" } }))).toBe("auth signal in agent output");
 		expect(frameStopReason(update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "12. Credit where credit is due; no charge." } }))).toBeUndefined();
 		expect(frameStopReason(update({ sessionUpdate: "usage_update", used: 1, size: 2, _meta: { note: "pay-as-you-go" } }))).toBe("charge wording in a non-message frame");
+		// The guide command of agy 1.5.31, exactly as recorded, is help text, not a charge notice.
+		const stop = "charge wording in a non-message frame";
+		const commands = (...availableCommands: unknown[]) => update({ sessionUpdate: "available_commands_update", availableCommands });
+		const guide = commands({ ...GUIDE_COMMAND }, { name: "usage", description: "Show session token usage and account quota" });
+		expect(frameStopReason(guide)).toBeUndefined();
+		// The frame is not changed by the search.
+		expect(JSON.stringify(guide)).toContain("AI credits");
+		// Any other wording, name, key or shape stays searched.
+		expect(frameStopReason(commands({ ...GUIDE_COMMAND, description: `${GUIDE_COMMAND.description} This session is now using pay-as-you-go.` }))).toBe(stop);
+		expect(frameStopReason(commands({ name: "other", description: GUIDE_COMMAND.description }))).toBe(stop);
+		expect(frameStopReason(commands({ ...GUIDE_COMMAND, credits_used: 1 }))).toBe(stop);
+		expect(frameStopReason(commands({ name: "credits", description: "x" }))).toBe(stop);
+		expect(frameStopReason(commands({ name: "x", description: { text: "AI credits" } }))).toBe(stop);
+		expect(frameStopReason(commands({ name: "x", description: "x", input: { hint: "prepaid" } }))).toBe(stop);
+		expect(frameStopReason(commands(null, "AI credits"))).toBe(stop);
+		expect(frameStopReason(commands(null, 1, [], { ...GUIDE_COMMAND }))).toBeUndefined();
+		expect(frameStopReason(update({ sessionUpdate: "available_commands_update", availableCommands: { ...GUIDE_COMMAND } }))).toBe(stop);
+		expect(frameStopReason(update({ sessionUpdate: "available_commands_update", availableCommands: [{ ...GUIDE_COMMAND }], _meta: { note: "AI credits used" } }))).toBe(stop);
+		expect(frameStopReason(update({ sessionUpdate: "usage_update", availableCommands: [{ ...GUIDE_COMMAND }] }))).toBe(stop);
+		expect(frameStopReason({ method: "other/update", params: { update: { sessionUpdate: "available_commands_update", availableCommands: [{ ...GUIDE_COMMAND }] } } })).toBe(stop);
+		expect(frameStopReason({ method: "session/update" })).toBeUndefined();
+		expect(frameStopReason(commands({ ...GUIDE_COMMAND }, { name: "x", description: "Open https://accounts.google.com/o/oauth2/v2/auth" }))).toBe("auth signal in agent output");
 		expect(textStopReason("Enter the authorization code", "stderr")).toBe("auth signal in stderr");
 		expect(textStopReason("AI credits used", "stderr")).toBe("charge wording in stderr");
 		expect(textStopReason("oauth token loaded from keychain", "stderr")).toBeUndefined();
@@ -1068,6 +1128,83 @@ describe("agy CLI qualification rules", () => {
 		for (const key of ["credits_used", "creditBalance", "prepaid_balance", "pay_as_you_go", "payAsYouGo", "extra_charges"]) {
 			expect(textStopReason(JSON.stringify({ [key]: 0 }), "/usage")).toBe("charge wording in /usage");
 		}
+	});
+
+	it("judges crash-launch stdout by frame and its stderr as text", () => {
+		const frame = (body: Record<string, unknown>) => `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: body } })}\n`;
+		const guide = frame({ sessionUpdate: "available_commands_update", availableCommands: [{ ...GUIDE_COMMAND }] });
+		// The recorded command list, split across chunks, is not a stop.
+		let scan = relayScanner();
+		expect([guide.slice(0, 300), guide.slice(300, 420), guide.slice(420)].map((chunk) => scan("stdout", chunk))).toEqual([undefined, undefined, undefined]);
+		// Charge wording outside that help text still is, on the same scanner.
+		expect(scan("stdout", frame({ sessionUpdate: "usage_update", used: 1, size: 2, credits_used: 1 }))).toBe("crash launch: charge wording in a non-message frame");
+		scan = relayScanner();
+		expect(scan("stdout", `${guide}AI credits exhausted\n`)).toBe("charge wording in crash-launch agent output");
+		scan = relayScanner();
+		expect(scan("stdout", "Opening in existing browser")).toBe("auth signal in crash-launch agent output");
+		scan = relayScanner();
+		expect(scan("stdout", `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "fs/read_text_file", params: {} })}\n`)).toBe("crash launch: client fs request");
+		scan = relayScanner();
+		expect(scan("stderr", "AI cre")).toBeUndefined();
+		expect(scan("stderr", "dits used")).toBe("charge wording in crash-launch agent output");
+		// A frame cut off when the helper is killed is judged only once the output has ended.
+		scan = relayScanner();
+		expect(guide.slice(0, -20)).toContain("pay-as-you-go");
+		expect(scan("stdout", guide.slice(0, -20))).toBeUndefined();
+		// At the end, a cut-off guide frame is still not a stop, wherever it was cut.
+		expect(scan.finish()).toBeUndefined();
+		scan = relayScanner();
+		expect(scan("stdout", guide.slice(0, 300))).toBeUndefined();
+		expect(scan.finish()).toBeUndefined();
+		// Any other charge wording left without a line end is.
+		scan = relayScanner();
+		expect(scan("stdout", "AI credits exhausted")).toBeUndefined();
+		expect(scan.finish()).toBe("charge wording in an unterminated crash-launch fragment");
+		scan = relayScanner();
+		expect(scan("stdout", `${guide.slice(0, -20)} pay-as-you-go`)).toBeUndefined();
+		expect(scan.finish()).toBe("charge wording in an unterminated crash-launch fragment");
+		scan = relayScanner();
+		expect(scan("stdout", guide.replace("antigravity-guide", "other").slice(0, -20))).toBeUndefined();
+		expect(scan.finish()).toBe("charge wording in an unterminated crash-launch fragment");
+		// A whole frame left without a line end is judged as a frame.
+		const request = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "fs/read_text_file", params: {} });
+		scan = relayScanner();
+		expect(scan("stdout", request)).toBeUndefined();
+		expect(scan.client()).toBe(false);
+		expect(scan.finish()).toBe("crash launch: client fs request");
+		expect(scan.client()).toBe(true);
+		scan = relayScanner();
+		expect(scan("stdout", guide.trimEnd())).toBeUndefined();
+		expect(scan.finish()).toBeUndefined();
+		scan = relayScanner();
+		expect(scan("stdout", JSON.stringify({ other: { sessionUpdate: "available_commands_update", availableCommands: [{ ...GUIDE_COMMAND }] } }))).toBeUndefined();
+		expect(scan.finish()).toBe("crash launch: charge wording in a non-message frame");
+		// The guide text outside a command-list frame is not left out of a fragment.
+		scan = relayScanner();
+		expect(scan("stdout", `{"x":[${JSON.stringify({ ...GUIDE_COMMAND })}`)).toBeUndefined();
+		expect(scan.finish()).toBe("charge wording in an unterminated crash-launch fragment");
+		// A client request is recorded whatever the first stop reason in the chunk was.
+		scan = relayScanner();
+		expect(scan("stdout", `AI credits exhausted\n${request}\n`)).toBe("charge wording in crash-launch agent output");
+		expect(scan.client()).toBe(true);
+		// A repeated member keeps only its last value when parsed; the raw line is searched too.
+		scan = relayScanner();
+		expect(scan("stdout", '{"method":"session/update","note":"AI credits used","note":"x"}\n')).toBe("charge wording in the raw crash-launch agent output that the parsed frame does not show");
+		// Also beside the guide command, and when the guide text itself is the dropped value.
+		scan = relayScanner();
+		expect(scan("stdout", guide.replace('{"jsonrpc"', '{"note":"AI credits used","note":"x","jsonrpc"'))).toBe("charge wording in the raw crash-launch agent output that the parsed frame does not show");
+		scan = relayScanner();
+		expect(scan("stdout", guide.replace('{"jsonrpc"', `{"note":${JSON.stringify(GUIDE_COMMAND.description)},"note":"x","jsonrpc"`))).toBe("charge wording in the raw crash-launch agent output that the parsed frame does not show");
+		// The guide text under another key after the list marker is not left out of a fragment.
+		scan = relayScanner();
+		expect(scan("stdout", `{"method":"session/update","params":{"update":{"sessionUpdate":"available_commands_update","_meta":[${JSON.stringify({ ...GUIDE_COMMAND })}`)).toBeUndefined();
+		expect(scan.finish()).toBe("charge wording in an unterminated crash-launch fragment");
+		scan = relayScanner();
+		expect(scan("stdout", '{"note":"Opening in existing browser","note":"x"}\n')).toBe("auth signal in crash-launch agent output");
+		// No prompt is sent in the crash launch, so a message frame is searched too.
+		const chunk = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" }, _meta: { credits_used: 1 } };
+		expect(frameStopReason({ method: "session/update", params: { sessionId: "s", update: chunk } })).toBeUndefined();
+		expect(relayScanner()("stdout", frame(chunk))).toBe("crash launch: charge wording in a non-message frame");
 	});
 
 	it("rejects a usage reading on a scale other than 0 to 1", () => {

@@ -1,6 +1,7 @@
 // Offline stand-in for `agy acp` serving Claude ids, used only to dry-run the
 // CLI qualification runner. argv: <scenario> <version>.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import readline from "node:readline";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -13,6 +14,10 @@ const efforts = ["low", "medium", "high"];
 const bridgeMeta = { is_mcp_tool_call: true, mcp: { server: "pi-bridge", tool: "pi_qualification_echo" } };
 // Batch D: the runner adds `--agent <name>` for the restricted-agent launch.
 const agentMode = process.argv.includes("--agent");
+// agy 1.5.31's guide command, as recorded: help text that names billing topics.
+const guideCommand = { name: "antigravity-guide", description: "Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, releases, or customizations—including short names (\"Neon\", \"Carbon\", \"Hydrogen\", \"Orchestrator\") when asking about models or plans, not unrelated products like Neon Postgres." };
+// Whether this process was started by the runner's crash helper.
+const inCrashLaunch = execFileSync("ps", ["-o", "command=", "-p", String(process.ppid)], { encoding: "utf8" }).includes("agy-crash-helper");
 const sessions = new Map();
 const pendingPermissions = new Map();
 let nextSession = 0;
@@ -73,7 +78,7 @@ for await (const line of rl) {
 		if (scenario === "auth-error") { send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Authentication required" } }); continue; }
 		const sessionId = `fake-session-${++nextSession}`;
 		sessions.set(sessionId, { model: "gemini-4-neon-high", mcp: params.mcpServers?.find((server) => server.type === "http") });
-		send({ jsonrpc: "2.0", id, result: {
+		const opened = { jsonrpc: "2.0", id, result: {
 			sessionId,
 			modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
 			models: {
@@ -82,7 +87,32 @@ for await (const line of rl) {
 					...families.flatMap((family) => efforts.map((effort) => ({ modelId: `${family}-${effort}`, name: `${family} ${effort}` })))],
 			},
 			configOptions: configOptions("gemini-4-neon", "high"),
-		} });
+		} };
+		// In guide-split the list goes first, so the crash launch has read both
+		// writes before its session is ready.
+		const crashFragment = scenario === "crash-fragment" && inCrashLaunch;
+		// A crash launch whose session takes longer to open than the runner waits for its helper's output to end.
+		if (scenario === "slow-ready" && inCrashLaunch) await new Promise((resolve) => setTimeout(resolve, 5_500));
+		if (scenario !== "guide-split" && !crashFragment) send(opened);
+		// As agy 1.5.31 does, list the slash commands right after the session
+		// opens, in every launch, the crash launch included.
+		const listed = { jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "available_commands_update", availableCommands: [
+			scenario === "guide-notice" ? { ...guideCommand, description: `${guideCommand.description} This session is now using pay-as-you-go.` } : guideCommand,
+			{ name: "usage", description: "Show session token usage and account quota" },
+		] } } };
+		if (scenario === "guide-split") {
+			// Two writes that part inside the three bytes of the dash, as a pipe read may.
+			const bytes = Buffer.from(`${JSON.stringify(listed)}\n`);
+			const cut = bytes.indexOf(0xe2) + 1;
+			writeSync(1, bytes.subarray(0, cut));
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+			writeSync(1, bytes.subarray(cut));
+			send(opened);
+		} else if (crashFragment) {
+			// A notice with no line end, printed last, in the crash launch only.
+			// One write, so it has been relayed before the session is ready.
+			writeSync(1, `${JSON.stringify(opened)}\n${JSON.stringify(listed)}\nAI credits exhausted`);
+		} else send(listed);
 		// The profile default restated before any model change.
 		// Delayed, so it always lands after the response has been handled.
 		if (scenario === "default-restated") setTimeout(() => update(sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions("gemini-4-neon", "high") }), 100);
