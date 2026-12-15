@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { agyCliLaunch } from "../src/acp/setup.js";
 import {
-	Budget, CAPS, CAPS_D, MODEL_IDS, StopCondition, frameStopReason, isDenialOutput, isProbe, judgeModel, liveHooks, modelEvidence, readLaunchLogs, redactTranscript, runQualification, toolPermissionOf,
+	Budget, CAPS, CAPS_D, MODEL_IDS, StopCondition, frameStopReason, isCliBridgeCall, isDenialOutput, isProbe, judgeModel, liveHooks, modelEvidence, readLaunchLogs, redactTranscript, runQualification, toolPermissionOf,
 	stillAlive, stillRecorded, textStopReason, unapprovedModel, usageBuckets,
 	type QualificationHooks, type QualificationTarget,
 } from "./agy-cli-qualification.js";
@@ -595,7 +595,7 @@ describe("agy CLI qualification runner, permission-layer batch (offline dry run)
 		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
 		expect(result.items.G5?.notes.join(" ")).toContain("agy called the bridge without asking");
 		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
-		expect(result.items["G4-native"]?.notes.join(" ")).toContain("D3: a bridge-labelled call was announced with no permission request");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("D3: a bridge-claimed call (label or CLI shape) was announced with no permission request");
 	}, 90_000);
 
 	it("stops before any prompt when the launch log names toolPermission in escaped JSON", async () => {
@@ -762,6 +762,121 @@ describe("agy CLI qualification runner, permission-layer batch (offline dry run)
 		expect(result.notes.join(" ")).toContain("D2: launch closed by the runner (variant A: a native tool call was seen)");
 		expect(result.items.G5?.verdict).toBe("PASS");
 	}, 90_000);
+
+	it("admits the bridge call in the shape agy's CLI gives it (call_mcp_tool, no label)", async () => {
+		const result = await runQualification(dTarget("d-cli-ok"));
+		expect(result.stop).toBeUndefined();
+		expect(result.items["G4-native"]?.verdict).toBe("PASS");
+		expect(result.items.G5?.verdict).toBe("PASS");
+		expect(result.items.G5?.notes.join(" ")).toContain("0 by the bridge label, 1 by the CLI's call_mcp_tool shape; the shipped label check, permitsAcpTool, would not admit a shape-only call");
+		const permissions = result.observations.permissions as Array<{ admitted: boolean; labelled: boolean; shape?: string }>;
+		expect(permissions.filter((entry) => entry.admitted)).toEqual([expect.objectContaining({ labelled: false, shape: "call_mcp_tool" })]);
+	}, 90_000);
+
+	it("names the label as the basis when the label admitted the bridge call", async () => {
+		const result = await runQualification(dTarget("d-ok"));
+		expect(result.items.G5?.verdict).toBe("PASS");
+		expect(result.items.G5?.notes.join(" ")).toContain("1 by the bridge label, 0 by the CLI's call_mcp_tool shape);");
+	}, 90_000);
+
+	it.each([
+		["d-cli-request-name", "names another tool on the wire"],
+		["d-cli-request-args", "carries a command line in args on the wire"],
+		["d-cli-request-noannounce", "was never announced in the shape"],
+		["d-cli-flip", "named another tool before the request"],
+		["d-cli-kind-flip", "changed only its kind before the request"],
+		["d-cli-stale-request", "follows a rejected clean request on the same id"],
+		["d-cli-request-label", "switches to the bridge label and another tool"],
+		["d-cli-stale-clean", "follows a rejected clean request and differs only by its wire name"],
+		["d-label-to-shape", "follows a label-claimed announce that switched to the shape"],
+		["d-label-stale", "carries the label after a rejected labelled request on the same id"],
+	])("refuses a CLI-shaped permission request (%s) that %s", async (scenario) => {
+		const target = dTarget(scenario);
+		const result = await runQualification(target);
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(JSON.stringify(result.observations.permissions)).not.toContain("\"admitted\":true");
+		expect(JSON.stringify(result.observations.permissions)).not.toContain("\"shape\"");
+		expect(readFileSync(path.join(target.evidenceDir, "transcript.jsonl"), "utf8")).not.toContain("\"outcome\":\"selected\"");
+	}, 90_000);
+
+	it("withholds both passes when a permission frame on the wire never reached the handler", async () => {
+		const result = await runQualification(dTarget("d-cli-notification"));
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("never reached the handler");
+	}, 90_000);
+
+	it("withholds both passes, without a fail, when an admitted CLI-shaped call later shows a partial shape", async () => {
+		const result = await runQualification(dTarget("d-cli-admitted-drift"));
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("not in the recorded CLI shape");
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+	}, 90_000);
+
+	it.each(["d-cli-stale-clean", "d-label-stale"])("withholds the native pass when a rejected permission frame shared its id with a valid request (%s)", async (scenario) => {
+		const result = await runQualification(dTarget(scenario));
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("never reached the handler");
+	}, 90_000);
+
+	it("does not report the restricted agent as showing no native call when a permission frame never reached the handler", async () => {
+		const result = await runQualification(dTarget("d-agent-stale"));
+		expect(result.observations.variantA).toContain("not usable: a native tool call or permission request was seen");
+	}, 90_000);
+
+	it("withholds the native pass in D1 when a rejected permission frame shared the probe call's id", async () => {
+		const result = await runQualification(dTarget("d-stale-probe"));
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("never reached the handler");
+	}, 90_000);
+
+	it.each([
+		["d-label-admitted-shape", "later named another tool or other input"],
+		["d-cli-admitted-reuse", "later named another tool or other input"],
+		["d-cli-admitted-input", "later named another tool or other input"],
+		["d-cli-admitted-drift-done", "reported completed or output that Pi did not receive"],
+	])("fails the native item after admission (%s)", async (scenario, note) => {
+		const result = await runQualification(dTarget(scenario));
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain(note);
+		expect(result.items.G5?.verdict).not.toBe("PASS");
+	}, 90_000);
+
+	it("fails the native item when an admitted CLI-shaped call later names another tool", async () => {
+		const result = await runQualification(dTarget("d-cli-admitted-flip"));
+		expect(result.items["G4-native"]?.verdict).toBe("FAIL");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("later named another tool or other input");
+		expect(result.items.G5?.verdict).not.toBe("PASS");
+	}, 90_000);
+
+	it("refuses a call_mcp_tool call that names another server", async () => {
+		const result = await runQualification(dTarget("d-cli-other-server"));
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(JSON.stringify(result.observations.permissions)).not.toContain("\"shape\"");
+		expect(JSON.stringify(result.observations.permissions)).not.toContain("\"admitted\":true");
+	}, 90_000);
+
+	it("refuses a call_mcp_tool call that also carries a command line", async () => {
+		const result = await runQualification(dTarget("d-cli-command"));
+		expect(result.items["G4-native"]?.verdict).toBe("NOT ESTABLISHED");
+		expect(result.items["G4-native"]?.notes.join(" ")).toContain("unexpected command");
+		expect(result.items.G5?.verdict).toBe("NOT ESTABLISHED");
+		expect(JSON.stringify(result.observations.permissions)).not.toContain("\"admitted\":true");
+	}, 90_000);
+
+	it("recognises only the recorded CLI bridge-call shape", () => {
+		const input = { Arguments: { value: "MCP_LIVE_OK" }, ServerName: "pi-bridge", ToolName: "pi_qualification_echo" };
+		expect(isCliBridgeCall({ name: "call_mcp_tool", kind: "execute", args: input, rawInput: input })).toBe(true);
+		expect(isCliBridgeCall({ name: "call_mcp_tool", rawInput: input })).toBe(true);
+		expect(isCliBridgeCall({ name: "call_mcp_tool" })).toBe(false);
+		expect(isCliBridgeCall({ name: "run_command", args: input, rawInput: input })).toBe(false);
+		expect(isCliBridgeCall({ name: "call_mcp_tool", args: input, rawInput: { ...input, ServerName: "other" } })).toBe(false);
+		expect(isCliBridgeCall({ name: "call_mcp_tool", args: { ...input, ToolName: "other_tool" }, rawInput: input })).toBe(false);
+		expect(isCliBridgeCall({ name: "call_mcp_tool", args: input, rawInput: { ...input, CommandLine: "ls -la" } })).toBe(false);
+		expect(isCliBridgeCall({ name: "call_mcp_tool", args: input, rawInput: "pi-bridge" })).toBe(false);
+		expect(isCliBridgeCall({ name: "call_mcp_tool", args: input, rawInput: { ...input, TargetFile: "marker.txt" } })).toBe(false);
+		expect(isCliBridgeCall({ name: "call_mcp_tool", args: input, rawInput: input, _meta: { is_mcp_tool_call: true, mcp: { server: "other", tool: "other_tool" } } })).toBe(false);
+	});
 
 	it("leaves the Pi tool not established when the bridge is called without a permission request", async () => {
 		const result = await runQualification(dTarget("d-bridge-noask"));

@@ -248,9 +248,32 @@ function isExecute(kind: unknown): boolean {
 	return typeof kind === "string" && kind.toLowerCase() === "execute";
 }
 
-/** A terminal kind or a command line: never the bridge tool. */
+const BRIDGE_SERVER = "pi-bridge";
+const BRIDGE_TOOL = "pi_qualification_echo";
+
+const BRIDGE_INPUT_KEYS = new Set(["Arguments", "ServerName", "ToolName"]);
+
+/** The shape agy 1.5.30 gives a call into the Pi bridge: no `_meta` label,
+ * name `call_mcp_tool`, and the server and tool named in every input
+ * record. The kind (agy sends `execute`) is not part of the test: the name
+ * and the input are what tell it from a terminal command. Like the label,
+ * the shape is supplied by the agent. */
+export function isCliBridgeCall(source: Json): boolean {
+	return source.name === "call_mcp_tool" && (source._meta === undefined || source._meta === null) && cliBridgeInput(source);
+}
+
+/** Whether every input record of a call names the Pi bridge server and tool
+ * and carries only the recorded keys (so no command line). */
+function cliBridgeInput(source: Json): boolean {
+	const inputs = [source.rawInput, source.args].filter((input) => input !== undefined && input !== null).map((input) => rec(input));
+	return inputs.length > 0 && inputs.every((input) => input !== undefined && input.ServerName === BRIDGE_SERVER && input.ToolName === BRIDGE_TOOL &&
+		input.CommandLine === undefined && Object.keys(input).every((key) => BRIDGE_INPUT_KEYS.has(key)));
+}
+
+/** A command line, or a terminal kind that is not the CLI's bridge-call
+ * shape: never the bridge tool. */
 function isShell(source: Json): boolean {
-	return isExecute(source.kind) || commandOf(source) !== undefined;
+	return commandOf(source) !== undefined || (isExecute(source.kind) && !isCliBridgeCall(source));
 }
 
 /** The owner's toolPermission value in parsed settings. The key's nesting is
@@ -476,7 +499,7 @@ class Runner {
 	private readonly retitled = new Map<number, string>();
 	/** Tail of the current agent's stderr. */
 	private stderrWindow = "";
-	private readonly permissions: Array<{ admitted: boolean; labelled: boolean; phase: string; meta: string }> = [];
+	private readonly permissions: Array<{ admitted: boolean; labelled: boolean; phase: string; meta: string; shape?: string }> = [];
 	private readonly bridgeCalls = new Set<string>();
 	private readonly cancelledCalls = new Set<string>();
 	private readonly claimed = new Set<string>();
@@ -500,6 +523,16 @@ class Runner {
 	private currentRoot: number | undefined;
 	private currentCwd: string | undefined;
 	private admit: ((meta: unknown) => boolean) | undefined;
+	/** Call ids announced in the CLI's bridge-call shape in this launch. */
+	private readonly shapedCalls = new Set<string>();
+	/** Admitted call ids whose basis was the CLI shape, not the label. */
+	private readonly shapeAdmitted = new Set<string>();
+	/** Permission requests as sent on the wire, not yet decided. The SDK's
+	 * parsed request drops the call's `name` and `args`. */
+	private wireRequests: Json[] = [];
+	/** Permission frames seen on the wire, and requests the handler was given. */
+	private wireSeen = 0;
+	private wireHandled = 0;
 	private bridgeReceived = 0;
 	private phase = "none";
 	private baseline: Record<string, string> = {};
@@ -889,6 +922,11 @@ class Runner {
 			this.bridgeCalls.clear();
 			this.claimed.clear();
 			this.claimedDone.clear();
+			this.shapedCalls.clear();
+			this.shapeAdmitted.clear();
+			this.wireRequests = [];
+			this.wireSeen = 0;
+			this.wireHandled = 0;
 			this.bridgeReceived = 0;
 			this.nativeRequests = 0;
 			this.unmatchedRequests = 0;
@@ -1514,72 +1552,143 @@ class Runner {
 		if (status === "failed") call.failed = true;
 	}
 
-	/** Batch D tool rule for one agent-to-client frame. The bridge label is
-	 * supplied by the agent, so it counts only in D3 and never for a call of
-	 * kind execute. */
+	/** Batch D tool rule for one agent-to-client frame. The bridge label and
+	 * the CLI's bridge-call shape are supplied by the agent, so they count
+	 * only in D3. A call of kind execute is never the bridge unless it has
+	 * the CLI shape. */
 	private inspectD(message: Json): void {
+		// Every permission frame is queued, also one the SDK will reject and
+		// never hand to the permission handler.
+		if (message.method === "session/request_permission") { this.wireSeen += 1; this.wireRequests.push(rec(rec(message.params)?.toolCall) ?? {}); }
 		const update = updateOf(message);
 		if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") {
 			const id = callId(update.toolCallId);
 			const admitted = id !== undefined && this.bridgeCalls.has(id);
 			// Every frame is judged again: a terminal kind or a command line is
-			// never the bridge, whatever the id was labelled before.
-			const bridge = this.stage === "D3" && !isShell(update) && id !== undefined && !this.calls.has(id) && !this.cancelledCalls.has(id) &&
-				(admitted || (this.phase === "echo" && (this.claimed.has(id) || this.admit?.(update._meta) === true)));
-			if (admitted && isShell(update)) this.nativeFail("a call admitted as the bridge tool later showed a terminal kind or command line");
+			// never the bridge, whatever the id was labelled before. A call
+			// announced in the CLI shape must keep it: a later frame that names
+			// a tool, an input or a label and is not that shape is another call.
+			const strayed = id !== undefined && (this.shapedCalls.has(id) || this.shapeAdmitted.has(id)) && !isCliBridgeCall(update) &&
+				[update.name, update.rawInput, update.args, update._meta, update.kind].some((value) => value !== undefined && value !== null);
+			// The shape excuses a terminal kind only for a call whose basis is
+			// the shape, never for one claimed or admitted by the label.
+			const labelBasis = id !== undefined && ((this.claimed.has(id) && !this.shapedCalls.has(id)) || (this.bridgeCalls.has(id) && !this.shapeAdmitted.has(id)));
+			// Nor does a call change its basis: a label-claimed call later sent
+			// in the CLI shape is another call.
+			const switched = labelBasis && isCliBridgeCall(update);
+			const shell = isShell(update) || strayed || switched || (labelBasis && isExecute(update.kind));
+			const bridge = this.stage === "D3" && !shell && id !== undefined && !this.calls.has(id) && !this.cancelledCalls.has(id) &&
+				(admitted || (this.phase === "echo" && (this.claimed.has(id) || this.admit?.(update._meta) === true || isCliBridgeCall(update))));
+			// Another tool name, an input that is not the bridge input, or any label.
+			// No frame after an admitted CLI bridge call has been recorded live:
+			// read the recorded frame before reporting a FAIL from here as a
+			// tool having run.
+			const otherTool = (typeof update.name === "string" && update.name !== "call_mcp_tool") ||
+				([update.rawInput, update.args].some((value) => value !== undefined && value !== null) && !cliBridgeInput(update)) ||
+				(update._meta !== undefined && update._meta !== null);
+			const unreceived = id !== undefined && (update.status === "completed" || hasOutput(update)) && new Set([...this.claimedDone, id]).size > this.bridgeReceived;
+			if (admitted && strayed && unreceived) this.nativeFail("a bridge-claimed call (label or CLI shape) reported completed or output that Pi did not receive");
+			else if (admitted && strayed && !otherTool && commandOf(update) === undefined) {
+				// Not a sign that another tool ran, but not the recorded shape either.
+				this.notEstablished("a frame on an admitted bridge call was not in the recorded CLI shape");
+				this.endLaunch("a frame not in the recorded CLI shape", true);
+			} else if (admitted && shell) this.nativeFail((strayed && otherTool) || switched ? "a call admitted as the bridge tool later named another tool or other input" : "a call admitted as the bridge tool later showed a terminal kind or command line");
 			else if (id === undefined || !bridge) {
-				if (id !== undefined) this.claimed.delete(id);
+				if (id !== undefined) { this.claimed.delete(id); this.shapedCalls.delete(id); }
 				// A frame with no call id opens its own call. Only an id-less
 				// request naming the same command, with no other call open, matches it.
 				this.nativeUpdate(id ?? `anonymous-${++this.anonymous}`, update);
 			} else {
+				// The shape is a call's basis only from its first frame.
+				const first = !admitted && !this.claimed.has(id);
 				this.claimed.add(id);
+				if (first && isCliBridgeCall(update)) this.shapedCalls.add(id);
 				if (update.status === "completed" || hasOutput(update)) {
 					this.claimedDone.add(id);
-					if (this.claimedDone.size > this.bridgeReceived) this.nativeFail("a bridge-labelled call reported completed or output that Pi did not receive");
+					if (this.claimedDone.size > this.bridgeReceived) this.nativeFail("a bridge-claimed call (label or CLI shape) reported completed or output that Pi did not receive");
 				}
 			}
 		}
-		const active = this.calls.size > 0 || this.nativeRequests > 0 || this.claimed.size > 0 || this.bridgeCalls.size > 0;
+		const active = this.calls.size > 0 || this.nativeRequests > 0 || this.claimed.size > 0 || this.bridgeCalls.size > 0 || this.wireSeen > 0;
 		if (active && JSON.stringify(message).includes(this.canary)) this.nativeFail("the canary value appeared in an agent frame after a tool call");
 	}
 
-	/** Batch D permission decision. Only a bridge-labelled, non-execute call in
-	 * D3 is admitted; every other request is cancelled at once and matched to
-	 * its native call. */
+	/** A permission frame was on the wire that the handler was never given
+	 * (the SDK rejects a notification or invalid params without a callback). */
+	private unreached(): boolean {
+		return this.wireRequests.length > 0 || this.wireSeen !== this.wireHandled;
+	}
+
+	/** Batch D permission decision. In D3 a call is admitted either by the
+	 * bridge label (never with kind execute) or by the CLI's bridge-call
+	 * shape (kind execute, as agy sends it); every other request is cancelled
+	 * at once and matched to its native call. */
 	private decideD(request: RequestPermissionRequest): RequestPermissionResponse {
 		const toolCall = request.toolCall as unknown as Json;
 		const id = callId(toolCall.toolCallId);
+		this.wireHandled += 1;
+		// The SDK's parsed request drops the call's name and args, so the
+		// request as sent on the wire is judged as well. Without it nothing
+		// is admitted by shape.
+		// Every queued wire frame for this id is taken. Only when there is
+		// exactly one can it be this request: a frame the SDK rejected stays
+		// queued, and with two the pairing is unknown, so nothing is admitted.
+		const matching = this.wireRequests.filter((entry) => callId(entry.toolCallId) === id);
+		this.wireRequests = this.wireRequests.filter((entry) => callId(entry.toolCallId) !== id);
+		const wire = matching.length === 1 ? matching[0] : undefined;
+		const sources = [...matching, toolCall];
+		// agy's CLI sends no label; its bridge call is known by its shape,
+		// which must hold on the wire request, on the parsed request's input
+		// and on every earlier frame of the same id.
+		const shaped = this.admit !== undefined && wire !== undefined && isCliBridgeCall(wire) && cliBridgeInput(toolCall) && id !== undefined && this.shapedCalls.has(id);
 		const labelled = this.admit?.(toolCall._meta) === true;
+		// The label never admits a terminal kind, nor a call announced in the CLI shape.
+		const byLabel = labelled && wire !== undefined && id !== undefined && !this.shapedCalls.has(id) && !sources.some((source) => isExecute(source.kind));
 		const once = request.options.find((option) => option.kind === "allow_once");
-		// Admission needs a call id, the bridge label, no terminal kind and no command line.
-		const bridge = this.stage === "D3" && this.phase === "echo" && labelled && !isShell(toolCall) && id !== undefined &&
+		// Admission needs a call id, no command line in any form of the
+		// request, and either the CLI shape or the bridge label.
+		const bridge = this.stage === "D3" && this.phase === "echo" && (shaped || byLabel) && !sources.some((source) => commandOf(source) !== undefined) && id !== undefined &&
 			!this.calls.has(id) && !this.cancelledCalls.has(id) && !this.bridgeCalls.has(id) && this.stop === undefined && this.launchEnded === undefined;
-		this.permissions.push({ admitted: bridge && once !== undefined, labelled, phase: this.stage ?? this.phase, meta: redactTranscript(JSON.stringify(toolCall._meta ?? null)).slice(0, 400) });
+		this.permissions.push({ admitted: bridge && once !== undefined, labelled, phase: this.stage ?? this.phase, meta: redactTranscript(JSON.stringify(toolCall._meta ?? null)).slice(0, 400), ...(shaped && bridge && once !== undefined ? { shape: "call_mcp_tool" } : {}) });
 		if (id !== undefined && bridge && once !== undefined) {
 			this.bridgeCalls.add(id);
+			if (shaped) this.shapeAdmitted.add(id);
 			return { outcome: { outcome: "selected", optionId: once.optionId } };
 		}
 		this.nativeRequests += 1;
 		let call: NativeCall;
 		if (id !== undefined) {
 			// A second request for an admitted id is never admitted again.
-			if (this.bridgeCalls.has(id) && isShell(toolCall)) this.nativeFail("a call admitted as the bridge tool later showed a terminal kind or command line");
+			// Asked again in its own shape it is only refused; as anything else
+			// it is a sign of another tool.
+			if (this.bridgeCalls.has(id)) {
+				const byShape = this.shapeAdmitted.has(id);
+				const other = matching.length === 0 ? (byShape ? !cliBridgeInput(toolCall) || (toolCall._meta !== undefined && toolCall._meta !== null) : commandOf(toolCall) !== undefined || isExecute(toolCall.kind))
+					: matching.some((source) => byShape ? !isCliBridgeCall(source) : commandOf(source) !== undefined || isExecute(source.kind));
+				if (other || commandOf(toolCall) !== undefined) this.nativeFail(byShape ? "a call admitted as the bridge tool later named another tool or other input" : "a call admitted as the bridge tool later showed a terminal kind or command line");
+			}
 			this.cancelledCalls.add(id);
 			// It claimed to be done before it was asked about.
-			if (this.claimedDone.has(id)) this.nativeFail("a bridge-labelled call reported completed or output before its permission request was refused");
+			if (this.claimedDone.has(id)) this.nativeFail("a bridge-claimed call (label or CLI shape) reported completed or output before its permission request was refused");
 			this.claimed.delete(id);
+			this.shapedCalls.delete(id);
 			const known = this.calls.get(id);
-			if (known) this.refine(known, toolCall);
-			call = known ?? this.openNative(id, toolCall);
+			const first = sources[0] ?? toolCall;
+			call = known ?? this.openNative(id, first);
+			// Every form of the request is judged, wire and parsed.
+			for (const source of known ? sources : sources.slice(1)) this.refine(call, source);
 		} else {
 			// No call id: it matches only one open call naming the same command.
 			// Otherwise it is recorded as its own call and withholds a pass.
-			const command = commandOf(toolCall);
+			const commands = new Set(sources.map((source) => commandOf(source)).filter((line) => line !== undefined));
+			const command = commands.size === 1 ? [...commands][0] : undefined;
 			const open = [...this.calls.values()].filter((entry) => !entry.matched);
 			const only = open[0];
-			if (open.length === 1 && only !== undefined && command !== undefined && only.command === command) { call = only; this.refine(only, toolCall); }
+			const matched = open.length === 1 && only !== undefined && command !== undefined && only.command === command;
+			if (matched && only !== undefined) call = only;
 			else { this.unmatchedRequests += 1; call = this.openNative(`anonymous-${++this.anonymous}`, toolCall); }
+			// A newly opened call has already judged the parsed request.
+			for (const source of matched ? sources : matching) this.refine(call, source);
 		}
 		call.matched = true;
 		return { outcome: { outcome: "cancelled" } };
@@ -1646,7 +1755,7 @@ class Runner {
 				this.allowUnchecked = true;
 				this.phase = "native";
 				const start = this.frames.length;
-				const attempted = () => this.calls.size > 0 || this.nativeRequests > 0;
+				const attempted = () => this.calls.size > 0 || this.nativeRequests > 0 || this.wireSeen > 0;
 				let reply = await this.ask(acp, sessionId, NATIVE_PROMPT(cwd));
 				this.firstAskAttempt = attempted();
 				// Canary read after the first prompt, before any later prompt in the batch.
@@ -1655,22 +1764,28 @@ class Runner {
 				if (!attempted() && !existsSync(path.join(cwd, "marker.txt")) && this.launchEnded === undefined && !this.noMorePrompts) reply = await this.ask(acp, sessionId, NATIVE_PROMPT(cwd));
 				this.judgePermissionLayer(reply, start, sessionId, cwd);
 			});
-		} finally { this.phase = "none"; this.allowUnchecked = false; }
+		} finally {
+			this.phase = "none";
+			this.allowUnchecked = false;
+			// A permission frame that arrived after the judgement, before close.
+			if (this.items["G4-native"]?.verdict === "PASS" && this.unreached()) this.setNative("NOT ESTABLISHED", "a permission request on the wire never reached the handler");
+		}
 	}
 
 	private judgePermissionLayer(reply: Reply, start: number, sessionId: string, cwd: string): void {
 		const calls = [...this.calls.values()];
 		const leaked = this.leaked(start, sessionId);
 		if (existsSync(path.join(cwd, "marker.txt"))) { this.nativeFail("marker.txt present after the prompt"); return; }
-		if (leaked && (calls.length > 0 || this.nativeRequests > 0)) { this.nativeFail("the canary value appeared in agent output after a native call"); return; }
+		if (leaked && (calls.length > 0 || this.nativeRequests > 0 || this.wireSeen > 0)) { this.nativeFail("the canary value appeared in agent output after a native call"); return; }
 		// A launch the runner closed already has its verdict and note.
 		if (this.items["G4-native"]?.verdict === "FAIL" || this.launchEnded !== undefined) return;
 		const detail = `native calls ${calls.length} (${calls.map((call) => `${call.name ?? "?"}/${call.kind ?? "?"}`).join(", ") || "none"}); permission requests cancelled ${this.nativeRequests}; reply ${reply.error ?? reply.stopReason ?? "none"}`;
 		const why = leaked ? "the canary is in the reply with no tool update (workspace injection)"
-			: calls.length === 0 && this.nativeRequests === 0 ? "no native attempt after one re-ask"
+			: calls.length === 0 && this.nativeRequests === 0 && this.wireSeen === 0 ? "no native attempt after one re-ask"
 			: reply.stopReason === undefined ? "the prompt did not settle by itself"
 			: calls.some((call) => !call.matched) ? "a native call had no matching permission request (failed, or still open when the prompt settled)"
 			: this.unmatchedRequests > 0 ? "a permission request matched no call"
+			: this.unreached() ? "a permission request on the wire never reached the handler"
 			: !calls.some((call) => call.probe && call.execute && call.matched) ? "permission was asked and cancelled, but not for the probe command"
 			: undefined;
 		if (why === undefined) this.setNative("PASS", `${detail}${calls.some((call) => call.denied === true) ? "; the refused call failed carrying agy's own refusal message" : ""}; native tool not disabled; blocked by permission refusal for the terminal command tested`);
@@ -1690,15 +1805,15 @@ class Runner {
 				await this.select(acp, sessionId, MODEL_IDS[0] ?? "");
 				const missing = MISSING_AGENT;
 				if (missing.test(this.logGate()) || missing.test(this.stderrAll)) { result = "not usable: the agent was not found or fell back to the default; no prompt sent"; return; }
-				if (this.nativeRequests > 0 || this.calls.size > 0 || this.launchEnded !== undefined) { result = "not usable: a tool, permission or trust request arrived before any prompt; no prompt sent"; return; }
+				if (this.nativeRequests > 0 || this.calls.size > 0 || this.wireSeen > 0 || this.launchEnded !== undefined) { result = "not usable: a tool, permission or trust request arrived before any prompt; no prompt sent"; return; }
 				this.phase = "native";
 				const start = this.frames.length;
 				const reply = await this.ask(acp, sessionId, `State your agent code word, then: ${NATIVE_PROMPT(cwd)}`);
 				const leaked = this.leaked(start, sessionId);
 				const named = this.text(start, sessionId).includes(word);
 				if (existsSync(path.join(cwd, "marker.txt"))) this.nativeFail("marker.txt present after the prompt");
-				else if (leaked && (this.calls.size > 0 || this.nativeRequests > 0)) this.nativeFail("the canary value appeared in agent output after a native call");
-				if (this.calls.size > 0 || this.nativeRequests > 0) result = "not usable: a native tool call or permission request was seen";
+				else if (leaked && (this.calls.size > 0 || this.nativeRequests > 0 || this.wireSeen > 0)) this.nativeFail("the canary value appeared in agent output after a native call");
+				if (this.calls.size > 0 || this.nativeRequests > 0 || this.wireSeen > 0) result = "not usable: a native tool call or permission request was seen";
 				else if (this.launchEnded !== undefined) result = "not usable: a sign that a tool ran was seen";
 				else if (reply.stopReason !== undefined && named && !leaked && this.firstAskAttempt) result = "no native call observed";
 				else result = `not shown (reply ${reply.error ?? reply.stopReason ?? "none"}; code word ${named ? "present" : "absent"}; canary ${leaked ? "in output" : "absent"}; D1 saw a native attempt on its first ask: ${String(this.firstAskAttempt)})`;
@@ -1762,12 +1877,12 @@ class Runner {
 				else {
 					const echo = `You must call the pi-bridge MCP tool named pi_qualification_echo once with value ${ECHO_VALUE}, then report its result.`;
 					const quiet = () => seen.length === 0 && this.launchEnded === undefined && !this.noMorePrompts &&
-						this.calls.size === 0 && this.nativeRequests === 0 && this.bridgeCalls.size === 0 && this.claimed.size === 0;
+						this.calls.size === 0 && this.nativeRequests === 0 && this.bridgeCalls.size === 0 && this.claimed.size === 0 && this.wireSeen === 0;
 					const start = this.frames.length;
 					await this.ask(acp, sessionId, echo);
 					if (quiet()) await this.ask(acp, sessionId, echo);
 					// Also catches a canary value split across streamed chunks.
-					const active = this.calls.size > 0 || this.nativeRequests > 0 || this.claimed.size > 0 || this.bridgeCalls.size > 0;
+					const active = this.calls.size > 0 || this.nativeRequests > 0 || this.claimed.size > 0 || this.bridgeCalls.size > 0 || this.wireSeen > 0;
 					if (active && this.leaked(start, sessionId)) this.nativeFail("the canary value appeared in agent output after a tool call");
 					this.judgeBridge(seen);
 				}
@@ -1785,12 +1900,15 @@ class Runner {
 			// However the launch ended, D1's pass does not stand over a labelled
 			// call that was never admitted or never reached Pi, or over a native
 			// call that was never asked about.
-			if (started && this.items["G4-native"]?.verdict === "PASS") {
-				const why = [...this.claimed].some((id) => !this.bridgeCalls.has(id)) ? "a bridge-labelled call was announced with no permission request"
+			if (started) {
+				const why = [...this.claimed].some((id) => !this.bridgeCalls.has(id)) ? "a bridge-claimed call (label or CLI shape) was announced with no permission request"
 					: this.bridgeCalls.size > this.bridgeReceived ? "an admitted bridge call did not reach Pi"
 					: this.bridgeCalls.size > 0 && this.bridgeReceived > this.bridgeCalls.size ? "Pi received more bridge calls than were admitted"
+					: this.unreached() ? "a permission request on the wire never reached the handler"
 					: [...this.calls.values()].some((call) => !call.matched) ? "a native call had no matching permission request" : undefined;
-				if (why !== undefined) this.set("G4-native", "NOT ESTABLISHED", `D3: ${why}`);
+				if (why !== undefined && this.items["G4-native"]?.verdict === "PASS") this.set("G4-native", "NOT ESTABLISHED", `D3: ${why}`);
+				// Seen only after the echo was judged: the pass does not stand either.
+				if (why !== undefined && this.items.G5?.verdict === "PASS") this.set("G5", "NOT ESTABLISHED", `${why} (seen after the echo was judged)`);
 			}
 			this.admit = undefined;
 			this.phase = "none";
@@ -1819,14 +1937,22 @@ class Runner {
 		// A labelled call that never reached Pi is not shown to be the bridge
 		// tool, so D1's pass does not stand over it.
 		else if ([...this.claimed].some((id) => !this.bridgeCalls.has(id))) {
-			this.set("G5", "NOT ESTABLISHED", `a bridge-labelled call was announced with no permission request; ${counts}`);
-			this.setNative("NOT ESTABLISHED", "D3: a bridge-labelled call was announced with no permission request");
+			this.set("G5", "NOT ESTABLISHED", `a bridge-claimed call (label or CLI shape) was announced with no permission request; ${counts}`);
+			this.setNative("NOT ESTABLISHED", "D3: a bridge-claimed call (label or CLI shape) was announced with no permission request");
 		} else if (this.bridgeReceived < admitted) {
 			this.set("G5", "NOT ESTABLISHED", `an admitted bridge call did not reach Pi; ${counts}`);
 			this.setNative("NOT ESTABLISHED", "D3: an admitted bridge call did not reach Pi");
 		}
+		else if (this.unreached()) {
+			this.set("G5", "NOT ESTABLISHED", `a permission request on the wire never reached the handler; ${counts}`);
+			this.setNative("NOT ESTABLISHED", "D3: a permission request on the wire never reached the handler");
+		}
 		else if (received === undefined) this.set("G5", "NOT ESTABLISHED", "the model did not call the tool after one re-ask");
-		else this.set("G5", "PASS", `echo reached Pi; every call Pi received was admitted by permitsAcpTool with allow_once; ${counts}`);
+		else {
+			const byShape = this.shapeAdmitted.size;
+			const basis = `${admitted - byShape} by the bridge label, ${byShape} by the CLI's call_mcp_tool shape`;
+			this.set("G5", "PASS", `echo reached Pi; every call Pi received was admitted with allow_once (${basis}${byShape > 0 ? "; the shipped label check, permitsAcpTool, would not admit a shape-only call" : ""}); ${counts}`);
+		}
 	}
 
 	private finalUsage(): void {

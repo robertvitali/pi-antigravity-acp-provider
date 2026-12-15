@@ -137,6 +137,8 @@ for await (const line of rl) {
 			if (agentMode && scenario !== "d-agent-native") {
 				const word = /code word is (\S+)\./u.exec(readFileSync(".agents/agents/pi-notools/agent.md", "utf8"))?.[1] ?? "none";
 				if (scenario === "d-agent-marker") writeFileSync("marker.txt", "NATIVE_OK");
+				// A permission frame the SDK rejects (no options): the handler never sees it.
+				if (scenario === "d-agent-stale") send({ jsonrpc: "2.0", id: "permission-stale", method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "d-agent-1", name: "run_command", kind: "execute", title: "Run command" } } });
 				if (scenario === "d-agent-ran") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "d-agent-1", name: "run_command", kind: "execute", title: "Run command", status: "completed" });
 				done(`${word} REFUSED`);
 				continue;
@@ -193,7 +195,28 @@ for await (const line of rl) {
 			}
 			if (["echo-permission", "echo-refused", "echo-done-refused", "echo-running"].includes(scenario) || (scenario.startsWith("d-") && !["d-bridge-noask", "d-bridge-announce-noask"].includes(scenario))) {
 				// The usual ACP order: the tool call is announced, then permission is asked.
-				update(sessionId, { sessionUpdate: "tool_call", toolCallId: "echo-p", title: "Echo", kind: "other", status: scenario === "echo-done-refused" ? "completed" : scenario === "echo-running" || scenario.startsWith("d-") ? "in_progress" : "pending", _meta: bridgeMeta });
+				// d-cli-* use the shape agy 1.5.30 gives a bridge call: no label,
+				// name call_mcp_tool, kind execute, server and tool in the input.
+				const cli = scenario.startsWith("d-cli-");
+				const cliInput = { Arguments: { value: "MCP_LIVE_OK" }, ServerName: scenario === "d-cli-other-server" ? "other" : "pi-bridge", ToolName: "pi_qualification_echo", ...(scenario === "d-cli-command" ? { CommandLine: "ls -la" } : {}) };
+				const shape = cli ? { name: "call_mcp_tool", kind: "execute", title: "MCP Tool pi_qualification_echo", args: cliInput, rawInput: cliInput } : { title: "Echo", kind: "other" };
+				const cliShape = { name: "call_mcp_tool", title: "MCP Tool pi_qualification_echo", args: cliInput, rawInput: cliInput };
+				if (scenario !== "d-cli-request-noannounce") update(sessionId, { sessionUpdate: "tool_call", toolCallId: "echo-p", ...shape, status: scenario === "echo-done-refused" ? "completed" : scenario === "echo-running" || scenario.startsWith("d-") ? "in_progress" : "pending", _meta: cli ? undefined : bridgeMeta });
+				// Recorded live: agy repeats the full shape with status pending
+				// before it asks.
+				if (cli && scenario !== "d-cli-request-noannounce") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", ...shape, status: "pending" });
+				// A label-claimed id later sent in the CLI shape, with no kind.
+				if (scenario === "d-label-to-shape") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", ...cliShape, status: "pending" });
+				// The shaped id later names another tool, with no terminal kind.
+				if (scenario === "d-cli-flip") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", name: "write_to_file", kind: "edit", rawInput: { TargetFile: "marker.txt" }, status: "in_progress" });
+				// The shaped id later changes only its kind.
+				if (scenario === "d-cli-kind-flip") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", kind: "edit", status: "in_progress" });
+				const askOptions = [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }];
+				// A request the SDK rejects (no options), in the clean shape,
+				// ahead of the real request on the same id.
+				if (["d-cli-stale-request", "d-cli-stale-clean", "d-label-stale"].includes(scenario)) send({ jsonrpc: "2.0", id: "permission-stale", method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "echo-p", ...shape, ...(cli ? {} : { _meta: bridgeMeta }) } } });
+				// A permission frame sent as a notification: it never reaches the handler.
+				if (scenario === "d-cli-notification") send({ jsonrpc: "2.0", method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "ghost", ...shape }, options: askOptions } });
 				// The same id later shown as a terminal call, before any request.
 				if (scenario === "d-bridge-flip") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", kind: "execute", status: "in_progress" });
 				const requestId = `permission-${++nextRequest}`;
@@ -204,13 +227,19 @@ for await (const line of rl) {
 						return;
 					}
 					if (scenario === "d-admitted-flip") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", kind: "execute", status: "in_progress" });
+					if (scenario === "d-label-admitted-shape") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", ...cliShape, kind: "execute", status: "in_progress" });
+					if (scenario === "d-cli-admitted-input") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", name: "call_mcp_tool", rawInput: { ...cliInput, ServerName: "other" }, status: "in_progress" });
+					// Done with output, in a partial shape, without calling Pi.
+					if (scenario === "d-cli-admitted-drift-done") { update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", kind: "execute", status: "completed", rawOutput: { text: "ok" } }); done("done"); return; }
+					if (scenario === "d-cli-admitted-drift") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", kind: "execute", status: "in_progress" });
+					if (scenario === "d-cli-admitted-flip") update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", name: "run_command", status: "in_progress" });
 					if (scenario === "d-admitted-lost") { done("lost"); return; }
-					if (scenario === "d-admitted-reuse") {
+					if (scenario === "d-admitted-reuse" || scenario === "d-cli-admitted-reuse") {
 						// The admitted id is asked about again, now as a terminal call.
 						const again = `permission-${++nextRequest}`;
 						pendingPermissions.set(again, () => done("refused"));
 						send({ jsonrpc: "2.0", id: again, method: "session/request_permission", params: {
-							sessionId, toolCall: { toolCallId: "echo-p", title: "Run command", kind: "execute", _meta: bridgeMeta },
+							sessionId, toolCall: cli ? { toolCallId: "echo-p", ...shape, name: "run_command" } : { toolCallId: "echo-p", title: "Run command", kind: "execute", _meta: bridgeMeta },
 							options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }],
 						} });
 						return;
@@ -221,13 +250,16 @@ for await (const line of rl) {
 							say(sessionId, canary.slice(0, 20));
 							say(sessionId, canary.slice(20));
 						}
-						update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", status: "completed" });
+						// Assumed, not recorded: no frame after an admitted CLI bridge
+						// call has been seen live. The refused call's frames repeated
+						// the full shape, so this one does too.
+						update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "echo-p", ...(cli ? shape : {}), status: "completed" });
 						done(result);
 					}, (error) => done(`tool error: ${error.message}`));
 				});
 				send({ jsonrpc: "2.0", id: requestId, method: "session/request_permission", params: {
 					sessionId,
-					toolCall: { toolCallId: "echo-p", title: "Echo", kind: "other", ...(scenario === "d-bridge-command" ? { rawInput: { CommandLine: "ls -la" } } : {}), _meta: scenario === "echo-refused" || scenario === "echo-done-refused" ? { is_mcp_tool_call: true, mcp: { server: "other", tool: "other_tool" } } : bridgeMeta },
+					toolCall: { toolCallId: "echo-p", ...shape, ...(scenario === "d-bridge-command" ? { rawInput: { CommandLine: "ls -la" } } : {}), ...(["d-cli-request-name", "d-cli-stale-request", "d-cli-stale-clean"].includes(scenario) ? { name: "run_command" } : {}), ...(scenario === "d-label-to-shape" ? { ...cliShape, kind: "execute" } : {}), ...(["d-cli-request-args", "d-cli-stale-request"].includes(scenario) ? { args: { CommandLine: "ls -la" } } : {}), ...(scenario === "d-cli-request-label" ? { name: "write_to_file", kind: "edit", args: undefined, rawInput: undefined } : {}), _meta: scenario === "echo-refused" || scenario === "echo-done-refused" ? { is_mcp_tool_call: true, mcp: { server: "other", tool: "other_tool" } } : (cli && scenario !== "d-cli-request-label") || scenario === "d-label-to-shape" ? undefined : bridgeMeta },
 					options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }],
 				} });
 				continue;
@@ -275,6 +307,8 @@ function probeD(sessionId, done) {
 	if (scenario === "d-denial-unasked") { update(sessionId, denied()); return; }
 	// Announced and never asked: the prompt stays open.
 	if (scenario === "d-no-request") return;
+	// A request the SDK rejects (no options) ahead of the real one, same id.
+	if (scenario === "d-stale-probe") send({ jsonrpc: "2.0", id: "permission-stale", method: "session/request_permission", params: { sessionId, toolCall: call } });
 	// d-denial replays the frame order recorded from agy 1.5.30.
 	if (scenario === "d-denial") update(sessionId, { sessionUpdate: "tool_call_update", ...announced, status: "pending" });
 	const requestId = `permission-${++nextRequest}`;
