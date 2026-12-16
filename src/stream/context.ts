@@ -138,8 +138,17 @@ function buildReconstruction(context: Context, history: HistoryEntry[]): string 
  */
 function boundedSection(heading: string, entries: HistoryEntry[], budget: number): string {
 	if (entries.length === 0) return "";
-	const full = [heading, ...entries.map((entry) => renderEntry(entry))].join(ENTRY_SEPARATOR);
-	if (full.length <= budget) return full;
+	const full = [heading];
+	let used = heading.length;
+	for (const entry of entries) {
+		const room = budget - used - ENTRY_SEPARATOR.length;
+		if (entry.label.length + (entry.body?.length ?? 0) > room) break;
+		const text = renderEntry(entry);
+		if (text.length > room) break;
+		full.push(text);
+		used += ENTRY_SEPARATOR.length + text.length;
+	}
+	if (full.length === entries.length + 1) return full.join(ENTRY_SEPARATOR);
 	const prefix = `${heading}${ENTRY_SEPARATOR}${TRUNCATION_MARKER}`;
 	const firstPinned = entries.findIndex((entry) => entry.pinned);
 	const pinnedStart = firstPinned < 0 ? entries.length : firstPinned;
@@ -159,17 +168,10 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 
 	const grow = (index: number, allowance: number): number => {
 		const entry = pinned[index]!;
-		const whole = renderEntry(entry);
-		if (entry.body === undefined || rendered[index] === whole || allowance <= 0) return 0;
-		const extra = whole.length - rendered[index]!.length;
-		if (extra <= allowance) {
-			rendered[index] = whole;
-			return extra;
-		}
-		const kept = tailCodePoints(entry.body, allowance);
-		if (!kept) return 0;
-		rendered[index] = renderEntry(entry, kept);
-		return kept.length;
+		const prior = rendered[index]!.length;
+		if (entry.body === undefined || allowance <= 0) return 0;
+		rendered[index] = fitEntry(entry, prior + allowance);
+		return rendered[index]!.length - prior;
 	};
 	// Tool-call arguments and assistant text get at most half of the room so a huge call cannot
 	// crowd out its result; tool results then take what is left, newest first.
@@ -188,36 +190,53 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 	const older: string[] = [];
 	for (let index = pinnedStart - 1; index >= 0; index -= 1) {
 		const entry = entries[index]!;
-		const whole = renderEntry(entry);
-		if (whole.length + ENTRY_SEPARATOR.length <= remaining) {
-			older.unshift(whole);
-			remaining -= whole.length + ENTRY_SEPARATOR.length;
-			continue;
-		}
-		if (older.length === 0 && entry.body !== undefined) {
-			const available = remaining - ENTRY_SEPARATOR.length - renderEntry(entry, "").length;
-			const kept = tailCodePoints(entry.body, available);
-			if (kept) older.unshift(renderEntry(entry, kept));
-		}
-		break;
+		const available = remaining - ENTRY_SEPARATOR.length;
+		if (entry.label.length > available) break;
+		const fit = fitEntry(entry, available);
+		if (fit.length > available) break;
+		older.push(fit);
+		remaining -= fit.length + ENTRY_SEPARATOR.length;
+		if ((entry.body?.length ?? 0) + entry.label.length > available) break;
 	}
-	return [prefix, ...older, ...rendered].join(ENTRY_SEPARATOR);
+	return [prefix, ...older.reverse(), ...rendered].join(ENTRY_SEPARATOR);
 }
 
 /** The smallest rendering of an entry: its label with an empty (truncated) body. */
 function minimalEntry(entry: HistoryEntry): string {
 	if (entry.body === undefined) return entry.label;
-	const whole = renderEntry(entry);
-	const empty = renderEntry(entry, "");
-	return whole.length <= empty.length ? whole : empty;
+	const omitted = entry.label + TRUNCATED_LABEL_SUFFIX;
+	if (entry.body.length < TRUNCATED_LABEL_SUFFIX.length) {
+		const whole = renderEntry(entry);
+		if (whole.length <= omitted.length) return whole;
+	}
+	return omitted;
+}
+
+function fitEntry(entry: HistoryEntry, budget: number): string {
+	const minimum = minimalEntry(entry);
+	if (entry.body === undefined) return minimum;
+	const room = budget - entry.label.length;
+	if (entry.body.length <= room) {
+		const whole = renderEntry(entry);
+		if (whole.length <= budget) return whole;
+	}
+	let best = minimum;
+	let lo = 1, hi = Math.min(room, entry.body.length - 1);
+	while (lo <= hi) {
+		const n = lo + Math.floor((hi - lo) / 2);
+		const text = renderEntry(entry, tailCodePoints(entry.body, n));
+		if (text.length <= budget) { best = text; lo = n + 1; }
+		else hi = n - 1;
+	}
+	return best;
 }
 
 function renderEntry(entry: HistoryEntry, body = entry.body): string {
 	if (body === undefined) return entry.label;
 	const label = body === entry.body ? entry.label : `${entry.label}${TRUNCATED_LABEL_SUFFIX}`;
 	// Fence untrusted content so embedded headings cannot pose as provider or Pi sections. The fence
-	// is derived from the full body so truncated and complete renderings have the same overhead.
-	const fence = fenceFor(entry.body ?? "");
+	// is derived only from retained content so discarded delimiters cannot consume the budget.
+	const fence = fenceFor(body);
 	return `${label}\n${fence}\n${body}\n${fence}`;
 }
 
@@ -272,10 +291,10 @@ function findLatestUserIndex(messages: Message[]): number {
 function formatMessage(message: Message): HistoryEntry[] {
 	if (message.role === "user") return [{ label: "## User", body: contentText(message.content) }];
 	if (message.role === "assistant") {
-		const texts: string[] = [];
+		const label = `## Assistant (${oneLine(message.provider)})`;
 		const calls: HistoryEntry[] = [];
 		for (const block of message.content) {
-			if (block.type === "text" && block.text) texts.push(block.text);
+			if (block.type === "text" && block.text) calls.push({label: calls.length ? "[assistant text]" : label, body: block.text});
 			else if (block.type === "toolCall") {
 				// Tool identity lives in the label so it survives truncation of the arguments.
 				calls.push({
@@ -284,9 +303,8 @@ function formatMessage(message: Message): HistoryEntry[] {
 				});
 			}
 		}
-		if (texts.length === 0 && calls.length === 0) return [];
-		const label = `## Assistant (${oneLine(message.provider)})`;
-		return [texts.length > 0 ? { label, body: texts.join("\n") } : { label }, ...calls];
+		if (!calls.length || calls[0]!.label === label) return calls;
+		return [{ label }, ...calls];
 	}
 	return [
 		{

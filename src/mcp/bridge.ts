@@ -2,11 +2,14 @@ import type { McpServer as AcpMcpServer } from "@agentclientprotocol/sdk";
 import type { Tool } from "@earendil-works/pi-ai";
 import {
 	CallToolRequestSchema,
+	InitializeRequestSchema,
+	CancelledNotificationSchema,
 	ListToolsRequestSchema,
 	type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { CallSessions } from "./call-sessions.js";
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { types } from "node:util";
@@ -18,6 +21,8 @@ import { PACKAGE_VERSION, PERMISSION_TOOL_NAME } from "../constants.js";
 const BODY_LIMIT = 1024 * 1024;
 const SCHEMA_LIMIT = 64 * 1024;
 const MAX_TOOLS = 64;
+// Runtime fingerprints recurse over tool arguments; keep that recursion far below the stack limit.
+const MAX_ARGUMENT_DEPTH = 64;
 
 interface BridgeTool {
 	mcpName: string;
@@ -25,6 +30,13 @@ interface BridgeTool {
 	description: string;
 	inputSchema: Record<string, unknown>;
 	originalSchema: Tool["parameters"];
+}
+
+// Ownership is strictly local. Never put deadline hooks into MCP payloads.
+interface Delivery { assertLive: () => void; delivered?: () => void; undelivered?: () => void }
+const resultGuards = new WeakMap<CallToolResult, Delivery>();
+export function bindToolResultGuard(result: CallToolResult, assertLive: () => void, delivered?: () => void, undelivered?: () => void): void {
+	resultGuards.set(result, {assertLive, ...(delivered && {delivered}), ...(undelivered && {undelivered})});
 }
 
 export interface PiToolInvocation {
@@ -35,17 +47,36 @@ export interface PiToolInvocation {
 
 export interface PiMcpBridgeOptions {
 	tools: readonly Tool[];
-	onCall: (invocation: PiToolInvocation) => Promise<CallToolResult>;
+	getToolDeliveryGuard?: () => (() => void) | undefined;
+	/**
+	 * `signal` aborts when the HTTP request carrying this call closes before the reply (the client
+	 * aborts or closes it, or disconnects), or when this call's own protocol instance aborts its
+	 * handler. Clients that echo the negotiated session ID may cancel their own calls across POSTs.
+	 */
+	onCall: (invocation: PiToolInvocation, signal?: AbortSignal) => Promise<CallToolResult>;
 }
 
 export function piToolFingerprint(tools: readonly Tool[]): string {
 	const projected = projectTools(tools, []);
-	return JSON.stringify(projected.map((tool) => [tool.mcpName, tool.inputSchema]));
+	return fingerprint(projected);
+}
+
+function fingerprint(tools: BridgeTool[]): string {
+	const canonical = (value: unknown): unknown => {
+		if (Array.isArray(value)) return value.map(canonical);
+		if (value && typeof value === "object") {
+			return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+				.map(([key, item]) => [key, canonical(item)]));
+		}
+		return value;
+	};
+	return JSON.stringify(tools.map((tool) => [tool.mcpName, canonical(tool.inputSchema), tool.piName]));
 }
 
 export class PiMcpBridge {
 	readonly fingerprint: string;
 	readonly omissions: string[] = [];
+	private readonly sessions = new CallSessions({sessions: 32, callsPerSession: 64, calls: 128});
 	private readonly token = crypto.randomUUID().replaceAll("-", "");
 	private readonly tools: BridgeTool[];
 	private server: ReturnType<typeof createServer> | undefined;
@@ -53,7 +84,7 @@ export class PiMcpBridge {
 
 	constructor(private readonly options: PiMcpBridgeOptions) {
 		this.tools = projectTools(options.tools, this.omissions);
-		this.fingerprint = JSON.stringify(this.tools.map((tool) => [tool.mcpName, tool.inputSchema]));
+		this.fingerprint = fingerprint(this.tools);
 	}
 
 	permitsAcpTool(meta: unknown): boolean {
@@ -73,7 +104,8 @@ export class PiMcpBridge {
 		if (this.server && this.url) return this.descriptor();
 		this.server = createServer((request, response) => {
 			void this.handle(request, response).catch(() => {
-				if (!response.headersSent) response.writeHead(500, { "content-type": "application/json" });
+				if (this.options.getToolDeliveryGuard || response.headersSent) { response.destroy(); return; }
+				response.writeHead(500, { "content-type": "application/json" });
 				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "MCP bridge error" } }));
 			});
 		});
@@ -92,6 +124,7 @@ export class PiMcpBridge {
 		const server = this.server;
 		this.server = undefined;
 		this.url = undefined;
+		this.sessions.shutdown();
 		if (!server) return;
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
@@ -107,7 +140,7 @@ export class PiMcpBridge {
 	}
 
 	private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		if (request.url !== "/mcp" || request.method !== "POST") {
+		if (request.url !== "/mcp" || (request.method !== "POST" && request.method !== "DELETE")) {
 			response.writeHead(405).end();
 			return;
 		}
@@ -115,7 +148,37 @@ export class PiMcpBridge {
 			response.writeHead(401).end();
 			return;
 		}
+		const session = request.headers["mcp-session-id"];
+		if (session !== undefined && !this.sessions.has(session)) { response.writeHead(404).end(); return; }
+		if (request.method === "DELETE") {
+			response.writeHead(typeof session === "string" && this.sessions.terminate(session) ? 200 : 404).end(); return;
+		}
 		const body = await readJson(request);
+		const abandoned = new AbortController();
+		const deliveries = new Map<string | number, Delivery>();
+		const ids = new Set<string | number>();
+		const frames = Array.isArray(body) ? body : [body];
+		for (const msg of frames) {
+			if (!msg || typeof msg !== "object") continue;
+			if (typeof msg.id === "number" || typeof msg.id === "string") {
+				if (ids.has(msg.id)) { response.destroy(); return; }
+				ids.add(msg.id);
+				if (msg.method === "tools/call") {
+					const assertLive = this.options.getToolDeliveryGuard?.();
+					if (assertLive) deliveries.set(msg.id, { assertLive });
+				}
+			}
+		}
+		if (typeof session === "string" && !Array.isArray(body)) {
+			const cancel = CancelledNotificationSchema.safeParse(body);
+			if (cancel.success && cancel.data.params.requestId !== undefined && !("id" in (body as object))) {
+				this.sessions.cancel(session, cancel.data.params.requestId);
+				response.writeHead(202).end(); return;
+			}
+		}
+		response.once("close", () => {
+			if (!response.writableFinished) abandoned.abort();
+		});
 		const protocol = new Server(
 			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
 			{ capabilities: { tools: {} } },
@@ -127,10 +190,11 @@ export class PiMcpBridge {
 				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
 			})),
 		}));
-		protocol.setRequestHandler(CallToolRequestSchema, async (call) => {
+		protocol.setRequestHandler(CallToolRequestSchema, async (call, extra) => {
 			const tool = this.tools.find((candidate) => candidate.mcpName === call.params.name);
 			if (!tool) return toolError("Unknown or inactive Pi tool");
 			const args = call.params.arguments ?? {};
+			if (exceedsDepth(args, MAX_ARGUMENT_DEPTH)) return toolError("Arguments are nested too deeply");
 			try {
 				if (!Value.Check(tool.originalSchema, args)) {
 					return toolError("Arguments failed the original Pi tool schema");
@@ -138,17 +202,62 @@ export class PiMcpBridge {
 			} catch {
 				return toolError("The original Pi tool schema could not validate these arguments");
 			}
-			return this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args });
+			// Protocol cancellation belongs to this call, not the entire POST (which may be a batch).
+			// AbortSignal.any also preserves aborts that happened before the handler was invoked.
+			const registered = typeof session === "string" ? this.sessions.register(session, extra.requestId, abandoned.signal) : undefined;
+			try {
+				const signal = AbortSignal.any([abandoned.signal, extra.signal, ...(registered ? [registered.signal] : [])]);
+				const result = await this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args }, signal);
+				const guard = resultGuards.get(result);
+				if (guard && abandoned.signal.aborted) guard.undelivered?.();
+				else if (guard) deliveries.set(extra.requestId, guard);
+				return result;
+			} finally { registered?.release(); }
 		});
-		const transport = new StreamableHTTPServerTransport(
-			{ sessionIdGenerator: undefined } as unknown as ConstructorParameters<
-				typeof StreamableHTTPServerTransport
-			>[0],
-		);
+		const transport = new WebStandardStreamableHTTPServerTransport({});
 		try {
 			await protocol.connect(transport as Parameters<typeof protocol.connect>[0]);
-			await transport.handleRequest(request, response, body);
+			const headers = new Headers();
+			for (const [key, value] of Object.entries(request.headers)) if (typeof value === "string") headers.set(key, value);
+			const reply = await transport.handleRequest(new Request(this.url!, {method: "POST", headers, signal: abandoned.signal}), {parsedBody: body});
+			if (session === undefined && InitializeRequestSchema.safeParse(body).success && reply.ok) {
+				response.setHeader("Mcp-Session-Id", this.sessions.initialize());
+			}
+			for (const [key, value] of reply.headers) response.setHeader(key, value);
+			response.statusCode = reply.status;
+			const reader = reply.body?.getReader();
+			const isSse = reply.headers.get("content-type")?.startsWith("text/event-stream");
+			if (reader) try {
+				for (;;) {
+					const {done, value} = await reader.read();
+					if (done || response.destroyed) break;
+					let guard: Delivery | undefined;
+					let id: number | string | undefined;
+					if (deliveries.size) {
+						// This installed SDK enqueues exactly one complete JSON-RPC event per chunk.
+						// Refuse unexpected framing rather than deliver unattributed bytes.
+						const chunk = new TextDecoder().decode(value);
+						if (isSse && chunk === ": keepalive\n\n") {
+							await new Promise<void>((resolve, reject) => response.write(value, err => err ? reject(err) : resolve()));
+							continue;
+						}
+						const data = isSse ? /^event: message\ndata: ([^\n]*)\n\n$/u.exec(chunk)?.[1] : chunk;
+						if (!data) throw new Error("Unattributable MCP response");
+						const msg = JSON.parse(data);
+						id = msg?.id;
+						if (id === undefined || !ids.has(id)) throw new Error("Unattributable MCP response");
+						guard = deliveries.get(id);
+						try { guard?.assertLive(); }
+						catch { deliveries.delete(id); guard?.undelivered?.(); continue; }
+					}
+					await new Promise<void>((resolve, reject) => response.write(value, (err) => err ? reject(err) : resolve()));
+					if (id !== undefined) deliveries.delete(id);
+					guard?.delivered?.();
+				}
+			} finally { await reader.cancel().catch(() => {}); }
+			response.end();
 		} finally {
+			for (const guard of deliveries.values()) guard.undelivered?.();
 			await transport.close();
 			await protocol.close();
 		}
@@ -257,6 +366,10 @@ function snapshotArray(value: unknown, budget: ProjectionBudget): unknown[] | Sc
 	const length: unknown = Object.getOwnPropertyDescriptor(value, "length")?.value;
 	if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) return "unsupported_keyword";
 	spend(budget, length);
+	const names = Object.getOwnPropertyNames(value);
+	spend(budget, names.length);
+	if (names.some((name) => name !== "length" &&
+		(!/^(0|[1-9]\d*)$/u.test(name) || Number(name) >= length))) return "unsupported_keyword";
 	const copy: unknown[] = [];
 	for (let index = 0; index < length; index += 1) {
 		const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
@@ -365,6 +478,7 @@ function sanitizeNode(value: object, depth: number, budget: ProjectionBudget): S
 			spend(budget, 0, key.length + 5);
 			const properties: Record<string, unknown> = {};
 			for (const [name, schema] of propertyEntries) {
+				if (!Object.getOwnPropertyDescriptor(candidate, name)?.enumerable) return { reason: "unsupported_keyword" };
 				// Assigning "__proto__" would set the prototype instead of an own property, silently
 				// dropping its constraints from the advertised schema.
 				if (name === "__proto__") return { reason: "unsafe_property_name" };
@@ -453,6 +567,18 @@ function validBearerToken(header: string | undefined, token: string): boolean {
 	const actual = Buffer.from(header ?? "");
 	const expected = Buffer.from(`Bearer ${token}`);
 	return actual.byteLength === expected.byteLength && timingSafeEqual(actual, expected);
+}
+
+/** Iterative, so a hostile payload cannot overflow the stack while being measured. */
+function exceedsDepth(value: unknown, limit: number): boolean {
+	const stack: Array<[unknown, number]> = [[value, 0]];
+	while (stack.length > 0) {
+		const [current, depth] = stack.pop()!;
+		if (!current || typeof current !== "object") continue;
+		if (depth >= limit) return true;
+		for (const child of Object.values(current as Record<string, unknown>)) stack.push([child, depth + 1]);
+	}
+	return false;
 }
 
 function toolError(text: string): CallToolResult {

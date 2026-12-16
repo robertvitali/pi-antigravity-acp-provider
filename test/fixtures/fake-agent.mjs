@@ -13,6 +13,7 @@ let mode = "default";
 let permissionPromptId;
 let hangingPromptId;
 let bridgePromptId;
+let ignoreCancel = false;
 let mcpServer;
 
 for await (const line of rl) {
@@ -23,7 +24,7 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id: hangingPromptId, result: { stopReason: "cancelled" } });
 			hangingPromptId = undefined;
 		}
-		if (message.method === "session/cancel" && bridgePromptId !== undefined) {
+		if (message.method === "session/cancel" && bridgePromptId !== undefined && !ignoreCancel) {
 			send({ jsonrpc: "2.0", id: bridgePromptId, result: { stopReason: "cancelled" } });
 			bridgePromptId = undefined;
 		}
@@ -182,20 +183,57 @@ for await (const line of rl) {
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
-		if (text.includes("bridge") && mcpServer) {
+		// A prompt carrying the late tool result is a continuation, even when a fresh
+		// session re-sends the original request text.
+		const lateResult = params.prompt.some((block) => block.type === "resource" && block.resource?.text?.includes("late-result"));
+		if (text.includes("bridge") && mcpServer && !lateResult) {
 			bridgePromptId = id;
+			// "wedge" models an agent that neither finishes nor honors session/cancel.
+			ignoreCancel = text.includes("bridge wedge") || text.includes("ignore cancel");
 			if (scenario === "orphan-tool") {
-				setTimeout(() => send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } }), 130);
+				// The test signals only after the bridge has admitted the call and armed its timer.
+				process.once("SIGUSR1", () => send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } }));
 			}
-			const invocation = text.includes("parallel")
+			// "staggered" issues the second call after the 100 ms Pi tool batch has closed.
+			const secondDelay = text.includes("parallel") ? 50 : text.includes("staggered") ? 250 : undefined;
+			// "abandon" gives up on the late call before Pi sees it, as an agent may.
+			// Long enough after the call starts that the test observes it held first.
+			const secondSignal = text.includes("abandon") ? AbortSignal.timeout(1_250) : undefined;
+			const invocation = secondDelay !== undefined
 				? Promise.all([
 						invokeMcpTool(mcpServer, "first"),
-						new Promise((resolve) => setTimeout(resolve, 50)).then(() => invokeMcpTool(mcpServer, "second")),
+						new Promise((resolve) => setTimeout(resolve, secondDelay)).then(() => {
+							// Output after the Pi tool turn closed must reach the next Pi turn.
+							const thought = (chunk) => send({
+								jsonrpc: "2.0",
+								method: "session/update",
+								params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: chunk } } },
+							});
+							if (text.includes("flood")) {
+								// Empty chunks first, then more one-character chunks than the buffer keeps.
+								for (let i = 0; i < 10; i++) thought("");
+								for (let i = 0; i < 2_000; i++) thought("x");
+							} else if (text.includes("staggered")) thought("between calls");
+							return invokeMcpTool(mcpServer, "second", secondSignal);
+						}),
 					]).then((results) => results.join(","))
 				: invokeMcpTool(mcpServer, "from gemini");
 			void invocation.then(async (result) => {
 				if (text.includes("bridge delayed")) await new Promise((resolve) => setTimeout(resolve, 500));
 				if (bridgePromptId !== id) return;
+				if (text.includes("bridge stall") || text.includes("bridge wedge")) {
+					// Keep the ACP prompt open after the tool answer, as a live agent may,
+					// until the client sends session/cancel.
+					send({
+						jsonrpc: "2.0",
+						method: "session/update",
+						params: {
+							sessionId: params.sessionId,
+							update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "still working" } },
+						},
+					});
+					return;
+				}
 				bridgePromptId = undefined;
 				send({
 					jsonrpc: "2.0",
@@ -249,7 +287,7 @@ for await (const line of rl) {
 			method: "session/update",
 			params: {
 				sessionId: params.sessionId,
-				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello" } },
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: lateResult ? "late result delivered" : "Hello" } },
 			},
 		});
 		send({
@@ -265,14 +303,17 @@ for await (const line of rl) {
 	}
 }
 
-async function invokeMcpTool(server, text) {
+async function invokeMcpTool(server, text, signal) {
 	const headers = Object.fromEntries(server.headers.map((header) => [header.name, header.value]));
 	const client = new Client({ name: "fake-gemini", version: "1" }, { capabilities: {} });
 	const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
 	try {
 		await client.connect(transport);
-		const result = await client.callTool({ name: "pi_echo", arguments: { text } });
+		const result = await client.callTool({ name: "pi_echo", arguments: { text } }, undefined, signal ? { signal } : undefined);
 		return result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+	} catch (error) {
+		if (signal?.aborted) return "abandoned";
+		throw error;
 	} finally {
 		await client.close();
 	}

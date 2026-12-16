@@ -72,6 +72,30 @@ async function withClient(bridge: PiMcpBridge, run: (client: Client) => Promise<
 }
 
 describe("Pi MCP schema projection", () => {
+	it("omits arrays with extra own metadata without reading accessors and preserves neighbors", () => {
+		const choices = ["a"];
+		const getter = vi.fn(() => "metadata");
+		Object.defineProperty(choices, "note", { get: getter });
+		const bridge = projectAlongsideRoute([["extra", raw({ type: "object", properties: { value: { enum: choices } } })]]);
+		expect(bridge.omissions).toHaveLength(1);
+		expect(getter).not.toHaveBeenCalled();
+	});
+
+	it("omits non-enumerable property map entries", () => {
+		const properties = Object.defineProperty({}, "hidden", { value: { type: "string" }, enumerable: false });
+		const bridge = projectAlongsideRoute([["hidden", raw({ type: "object", properties })]]);
+		expect(bridge.omissions).toHaveLength(1);
+	});
+
+	it("canonicalizes object keyword order in fingerprints but preserves array order", () => {
+		const tool = (parameters: unknown): Tool => ({ name: "ordered", description: "ordered", parameters: raw(parameters) });
+		const a = tool({ type: "object", properties: { x: { type: "string", enum: ["a", "b"] } } });
+		const b = tool({ properties: { x: { enum: ["a", "b"], type: "string" } }, type: "object" });
+		const c = tool({ properties: { x: { enum: ["b", "a"], type: "string" } }, type: "object" });
+		expect(piToolFingerprint([a])).toBe(piToolFingerprint([b]));
+		expect(new PiMcpBridge({ tools: [b], onCall: async () => ({ content: [] }) }).fingerprint).toBe(piToolFingerprint([a]));
+		expect(piToolFingerprint([a])).not.toBe(piToolFingerprint([c]));
+	});
 	it("preserves literal choices in optional unions", () => {
 		const schema = projectedSchema(routeTool);
 		expect(schema.required).toBeUndefined();

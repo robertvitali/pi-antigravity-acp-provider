@@ -121,6 +121,7 @@ Recommended deadlines (configuration may tune within safe bounds):
 | Session new/model/mode | 30 s |
 | Prompt idle | 120 s excluding active permission UI |
 | Prompt overall | 10 min |
+| Pi tool wait | 300 s per call, from when Pi is shown the call |
 | Cancel grace | 1.5 s |
 | SIGTERM → SIGKILL | 1 s |
 | Idle process TTL | 10 min |
@@ -260,6 +261,38 @@ The MCP server parks calls rather than executing them internally. Requirements:
 - the provider-owned permission broker tool is never advertised back through MCP, preventing recursion.
 
 Do not execute Pi tool implementations directly from provider internals; that would bypass Pi hooks, rendering, policy, and transcript handling.
+
+#### Pi tool round trip
+
+One ACP prompt spans several Pi turns. The prompt has three phases, and a binding without a prompt is idle:
+
+| Phase | Meaning |
+|---|---|
+| attached | A Pi turn is open and receives the prompt's output. |
+| detached | The Pi turn closed with `toolUse`; Pi is running the tools and no turn is open. |
+| cancelling | `session/cancel` was sent; no output reaches Pi and no call is accepted. |
+
+```mermaid
+stateDiagram-v2
+    [*] --> attached: session/prompt
+    attached --> detached: tool batch closes the Pi turn
+    detached --> attached: Pi returns that turn's results
+    attached --> cancelling: abort
+    detached --> cancelling: abort, or any other Pi turn
+    attached --> [*]: prompt ends
+    detached --> [*]: prompt ends
+    cancelling --> [*]: prompt ends, or the agent is closed after the cancel grace
+```
+
+Rules:
+
+- Calls arriving within 100 ms of each other are shown to Pi in one tool turn.
+- A Pi turn re-attaches to the detached prompt only when its context is exactly the closed tool turn followed by a result for every call shown in it, the tools are unchanged, and none of those calls has already been answered. It is never queued behind the prompt that waits for it.
+- Any other Pi turn that finds a detached prompt cancels it and starts a new prompt after it has ended.
+- While detached, agent output is buffered (bounded by entries and characters) and calls are held (bounded by count) for the returning turn. A held call is released if the agent abandons its MCP request.
+- Without an owned response deadline, an expired tool wait answers only that call with a timeout error. If Pi later returns its result, that turn cancels the old prompt and a new prompt carries the result.
+- For a caller supplying `ownedAssertLive`, an expired wait while detached must not resume generation by sending a tool error. Cancel the old prompt before releasing its pending calls; preserve the agent when it acknowledges completion, and close it if it ignores cancellation. Reattachment requires the exact closed assistant turn and its tool results, plus a fresh response grant from the caller. A result for an expired or unrelated call does not authorize resumption.
+- Cancellation has one path: answer outstanding calls, send `session/cancel` and, if the prompt has not ended within the cancel grace, close the agent and drop the binding.
 
 ## 10. State persistence
 

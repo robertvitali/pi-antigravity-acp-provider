@@ -28,6 +28,34 @@ const model: Model<"antigravity-acp"> = {
 };
 
 describe("AntigravityRuntime", () => {
+	it.each([false, true])("reports bounded omission notices without tool text (supported tool: %s)", async (supported) => {
+		let servers: unknown;
+		const runtime = new AntigravityRuntime((options) => {
+			const connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] });
+			const newSession = connection.newSession.bind(connection);
+			vi.spyOn(connection, "newSession").mockImplementation(async (...args) => {
+				servers = args[2];
+				return newSession(...args);
+			});
+			return connection;
+		});
+		try {
+			const writer = runtime.stream(model, {
+				tools: [
+					{ name: "secret-tool-name", description: "secret-description", parameters: Type.String() },
+					...(supported ? [{ name: "echo", description: "Echo", parameters: Type.Object({}) }] : []),
+				],
+				messages: [{ role: "user", content: "hello", timestamp: 1 }],
+			}, { sessionId: "omissions" });
+			for await (const event of writer.stream) { void event; }
+			expect(writer.message.errorMessage).toBeUndefined();
+			const snapshot = await runtime.snapshot();
+			expect(snapshot.processes[0]?.toolOmissionNotices).toBe(1);
+			expect(JSON.stringify(snapshot)).not.toContain("secret-");
+			expect(servers).toHaveLength(supported ? 1 : 0);
+			expect((await runtime.snapshot()).processes[0]?.toolOmissionNotices).toBe(1);
+		} finally { await runtime.close(); }
+	});
 	it("selects personal OAuth by exact ID when business login is advertised first", async () => {
 		const runtime = new AntigravityRuntime((options) => new AntigravityAcpConnection({
 			...options, command: process.execPath, args: [fakeAgent, "business-first"],
@@ -71,12 +99,14 @@ describe("AntigravityRuntime", () => {
 		expect(bridgeUrl).toBeDefined();
 		await expect(fetch(bridgeUrl!)).rejects.toThrow();
 	});
-	it.each(["orphan-tool"])("clears orphaned timers on process exit: %s", async (scenario) => {
+	it.each(["orphan-tool"])("retires orphaned tool timers when their ACP prompt settles: %s", async (scenario) => {
 		const timers: ReturnType<typeof setTimeout>[] = [];
+		let admitted!: () => void;
+		const admission = new Promise<void>((resolve) => { admitted = resolve; });
 		const originalSetTimeout = globalThis.setTimeout;
 		const setTimer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((...args: Parameters<typeof setTimeout>) => {
 			const timer = originalSetTimeout(...args);
-			if (args[1] === 120_000) timers.push(timer);
+			if (args[1] === 300_000) { timers.push(timer); admitted(); }
 			return timer;
 		}) as typeof setTimeout);
 		const clearTimer = vi.spyOn(globalThis, "clearTimeout");
@@ -87,12 +117,19 @@ describe("AntigravityRuntime", () => {
 				tools: [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }],
 				messages: [{ role: "user", content: scenario === "orphan-tool" ? "use bridge" : "permission", timestamp: 1 }],
 			}, { sessionId: "orphan" });
-			for await (const event of writer.stream) { void event; }
-			await new Promise((resolve) => originalSetTimeout(resolve, 50));
-			expect(timers.some((timer) => !clearTimer.mock.calls.some(([cleared]) => cleared === timer))).toBe(true);
-			await connection.close();
-			await new Promise((resolve) => originalSetTimeout(resolve, 10));
-			expect(timers.every((timer) => clearTimer.mock.calls.some(([cleared]) => cleared === timer))).toBe(true);
+			const draining = (async () => { for await (const event of writer.stream) { void event; } })();
+			await admission;
+			connection.process.child.kill("SIGUSR1");
+			await draining;
+			const allCleared = () => timers.every((timer) => clearTimer.mock.calls.some(([cleared]) => cleared === timer));
+			expect(timers.length).toBeGreaterThan(0);
+			// The agent ends its prompt while the call is outstanding; the call must not outlive it.
+			for (let waited = 0; !allCleared() && waited < 2_000; waited += 10) {
+				await new Promise((resolve) => originalSetTimeout(resolve, 10));
+			}
+			expect(allCleared()).toBe(true);
+			expect(connection.process.alive).toBe(true);
+			expect((await runtime.snapshot()).bindings).toBe(1);
 		} finally { await runtime.close(); setTimer.mockRestore(); clearTimer.mockRestore(); }
 	});
 	it("rejects API keys even when reusing an existing session", async () => {
@@ -522,6 +559,341 @@ describe("AntigravityRuntime", () => {
 		} finally {
 			await runtime.close();
 		}
+	});
+
+	describe("tool round-trip stalls", () => {
+		const tools = [
+			{ name: "echo", description: "Echo text", parameters: Type.Object({ text: Type.String() }) },
+		];
+		const drain = async (writer: ReturnType<AntigravityRuntime["stream"]>) => {
+			const events = [];
+			for await (const event of writer.stream) events.push(event);
+			return events;
+		};
+		const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+		const toolTurn = async (runtime: AntigravityRuntime, prompt: string, sessionId: string, ownedAssertLive?: () => void) => {
+			const context: Context = { tools, messages: [{ role: "user", content: prompt, timestamp: 1 }] };
+			const done = (await drain(runtime.stream(model, context, { sessionId, apiKey: MANAGED_AUTH_MARKER, ...(ownedAssertLive ? {ownedAssertLive} : {}) }))).at(-1);
+			if (done?.type !== "done" || done.reason !== "toolUse") throw new Error("missing tool turn");
+			const call = done.message.content.find((block) => block.type === "toolCall");
+			if (!call || call.type !== "toolCall") throw new Error("missing tool call");
+			return { context, message: done.message, call };
+		};
+		const result = (call: { id: string; name: string }, text: string, timestamp: number) => ({
+			role: "toolResult" as const,
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text" as const, text }],
+			isError: false,
+			timestamp,
+		});
+
+		it.each([
+			["an agent that honors cancel", "use bridge stall"],
+			["an agent that ignores cancel", "use bridge wedge"],
+		])("delivers a Pi tool result that arrives after the tool wait expired: %s", async (_label, prompt) => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+				"default",
+				undefined,
+				{ toolTimeoutMs: 200 },
+			);
+			try {
+				const first = await toolTurn(runtime, prompt, "late-result");
+				await sleep(400);
+				const late = runtime.stream(
+					model,
+					{ tools, messages: [...first.context.messages, first.message, result(first.call, "late-result", 2)] },
+					{ sessionId: "late-result", apiKey: MANAGED_AUTH_MARKER },
+				);
+				const events = await drain(late);
+				expect(late.message.errorMessage).toBeUndefined();
+				expect(events.at(-1)).toMatchObject({ type: "done", reason: "stop" });
+				expect(late.message.content.filter((block) => block.type === "text")).toEqual([
+					{ type: "text", text: "late result delivered" },
+				]);
+			} finally {
+				await runtime.close();
+			}
+		}, 5_000);
+
+		it.each([false, true])("carries a staggered tool call into the next turn (owned=%s)", async (owned) => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+			);
+			try {
+				const guard = owned ? () => {} : undefined;
+				const first = await toolTurn(runtime, "use bridge staggered", "late-call", guard);
+				expect(first.call.arguments).toEqual({ text: "first" });
+				const deadline = Date.now() + 2_000;
+				while (Date.now() < deadline && (await runtime.snapshot()).processes[0]?.waitingForTools !== 2) await sleep(20);
+
+				const firstResults = [...first.context.messages, first.message, result(first.call, "result-1", 2)];
+				const second = runtime.stream(model, { tools, messages: firstResults }, { sessionId: "late-call", apiKey: MANAGED_AUTH_MARKER, ...(guard ? { ownedAssertLive: guard } : {}) });
+				const secondDone = (await drain(second)).at(-1);
+				expect(secondDone).toMatchObject({ type: "done", reason: "toolUse" });
+				// Output the agent sent while no Pi turn was open is kept for this turn.
+				expect(second.message.content[0]).toMatchObject({ type: "thinking", thinking: "between calls" });
+				const lateCall = second.message.content.find((block) => block.type === "toolCall");
+				if (!lateCall || lateCall.type !== "toolCall") throw new Error("late tool call was not carried forward");
+				expect(lateCall.arguments).toEqual({ text: "second" });
+
+				const third = runtime.stream(
+					model,
+					{ tools, messages: [...firstResults, second.message, result(lateCall, "result-2", 3)] },
+					{ sessionId: "late-call", apiKey: MANAGED_AUTH_MARKER, ...(guard ? { ownedAssertLive: guard } : {}) },
+				);
+				await drain(third);
+				expect(third.message.content).toEqual([{ type: "text", text: "result-1,result-2" }]);
+			} finally {
+				await runtime.close();
+			}
+		}, 5_000);
+
+		const waitFor = async (runtime: AntigravityRuntime, check: (waiting: number | undefined) => boolean) => {
+			const deadline = Date.now() + 2_000;
+			while (!check((await runtime.snapshot()).processes[0]?.waitingForTools)) {
+				if (Date.now() >= deadline) throw new Error("expected held-call state was not observed");
+				await sleep(20);
+			}
+		};
+
+		it("releases a held tool call the agent abandons before Pi sees it", async () => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+			);
+			try {
+				const first = await toolTurn(runtime, "use bridge staggered abandon", "abandon-call");
+				await waitFor(runtime, (waiting) => waiting === 2);
+				await waitFor(runtime, (waiting) => waiting === 1);
+				expect((await runtime.snapshot()).processes[0]?.waitingForTools).toBe(1);
+				const next = runtime.stream(
+					model,
+					{ tools, messages: [...first.context.messages, first.message, result(first.call, "result-1", 2)] },
+					{ sessionId: "abandon-call", apiKey: MANAGED_AUTH_MARKER },
+				);
+				expect((await drain(next)).at(-1)).toMatchObject({ type: "done", reason: "stop" });
+				expect(next.message.content.filter((block) => block.type === "toolCall")).toEqual([]);
+				expect(next.message.content.at(-1)).toEqual({ type: "text", text: "result-1,abandoned" });
+			} finally {
+				await runtime.close();
+			}
+		}, 8_000);
+
+		it("bounds the tool calls an agent can hold while no Pi turn is open", async () => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+				"default",
+				undefined,
+				{ maxPendingPiTools: 1 },
+			);
+			try {
+				const first = await toolTurn(runtime, "use bridge staggered", "bounded-calls");
+				// The late call arrives at 250 ms and is refused while the first is outstanding.
+				await sleep(400);
+				expect((await runtime.snapshot()).processes[0]?.waitingForTools).toBe(1);
+				const next = runtime.stream(
+					model,
+					{ tools, messages: [...first.context.messages, first.message, result(first.call, "result-1", 2)] },
+					{ sessionId: "bounded-calls", apiKey: MANAGED_AUTH_MARKER },
+				);
+				expect((await drain(next)).at(-1)).toMatchObject({ type: "done", reason: "stop" });
+				expect(next.message.content.at(-1)).toEqual({
+					type: "text",
+					text: "result-1,Too many Pi tool calls are already waiting in this turn",
+				});
+			} finally {
+				await runtime.close();
+			}
+		}, 5_000);
+
+		it("does not feed held calls into a continuation with changed tools", async () => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+			);
+			try {
+				const first = await toolTurn(runtime, "use bridge staggered", "changed-tools");
+				await waitFor(runtime, (waiting) => waiting === 2);
+				const generation = (await runtime.snapshot()).processes[0]?.generation;
+				const changed = [...tools, { name: "other", description: "Other", parameters: Type.Object({}) }];
+				const next = runtime.stream(
+					model,
+					{ tools: changed, messages: [...first.context.messages, first.message, result(first.call, "result-1", 2)] },
+					{ sessionId: "changed-tools", apiKey: MANAGED_AUTH_MARKER },
+				);
+				await drain(next);
+				const calls = next.message.content.filter((block) => block.type === "toolCall");
+				expect(calls.some((call) => call.type === "toolCall" && call.arguments.text === "second")).toBe(false);
+				// The held prompt was dropped and a replacement prompt started on a new process.
+				expect((await runtime.snapshot()).processes[0]?.generation).not.toBe(generation);
+			} finally {
+				await runtime.close();
+			}
+		}, 5_000);
+
+		it("a detached owned timeout cancels the ACP prompt before returning the tool error", async () => {
+			const runtime = new AntigravityRuntime(options => new AntigravityAcpConnection({
+				...options, command:process.execPath, args:[fakeAgent],
+			}), "default", undefined, {toolTimeoutMs:150});
+			try {
+				const first = await toolTurn(runtime, "use bridge stall", "owned-late", () => {});
+				const generation = (await runtime.snapshot()).processes[0]?.generation;
+				await waitFor(runtime, n => n === 0);
+				const next = runtime.stream(model, {tools, messages:[...first.context.messages,first.message,result(first.call,"late-result",2)]},
+					{sessionId:"owned-late", apiKey:MANAGED_AUTH_MARKER, ownedAssertLive:()=>{}});
+				expect((await drain(next)).at(-1)).toMatchObject({type:"done",reason:"stop"});
+				expect((await runtime.snapshot()).processes[0]?.generation).toBe(generation);
+			} finally { await runtime.close(); }
+		}, 5000);
+
+		it.each(["copy", "original"] as const)("does not resume when the closed assistant turn was changed (%s)", async (mode) => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+			);
+			try {
+				const first = await toolTurn(runtime, "use bridge stall", "replaced-turn");
+				const generation = (await runtime.snapshot()).processes[0]?.generation;
+				const replaced = mode === "original" ? first.message : {...first.message};
+				replaced.content = first.message.content.map((block) =>
+					block.type === "toolCall" ? { ...block, arguments: { text: "changed" } } : block);
+				const next = runtime.stream(model, {
+					tools, messages: [...first.context.messages, replaced, result(first.call, "late-result", 2)],
+				}, { sessionId: "replaced-turn", apiKey: MANAGED_AUTH_MARKER });
+				expect((await drain(next)).at(-1)).toMatchObject({ type: "done", reason: "stop" });
+				expect(next.message.content).toEqual([{ type: "thinking", thinking: "Checking" }, { type: "text", text: "late result delivered" }]);
+				// This fixture honors cancellation. The new prompt runs on its surviving agent;
+				// resuming the old (stall) prompt would not produce a completion.
+				expect((await runtime.snapshot()).processes[0]?.generation).toBe(generation);
+			} finally { await runtime.close(); }
+		}, 5_000);
+
+		it("releases a queued competitor when the active ACP prompt detaches", async () => {
+			let entered!: () => void, release!: () => void;
+			const ready = new Promise<void>(resolve => {entered = resolve;});
+			const gate = new Promise<void>(resolve => {release = resolve;});
+			const runtime = new AntigravityRuntime(options => {
+				const acp = new AntigravityAcpConnection({...options, command:process.execPath,args:[fakeAgent]});
+				const send = acp.prompt.bind(acp);
+				vi.spyOn(acp,"prompt").mockImplementationOnce(async (...args) => {
+					entered(); await gate; return send(...args);
+				});
+				return acp;
+			});
+			const opts = {sessionId:"queued-before-detach", apiKey:MANAGED_AUTH_MARKER};
+			try {
+				const a = runtime.stream(model,{tools,messages:[{role:"user",content:"use bridge stall",timestamp:1}]},opts);
+				await ready;
+				const b = runtime.stream(model,{tools,messages:[{role:"user",content:"next request",timestamp:2}]},opts);
+				await new Promise<void>(resolve => setImmediate(resolve));
+				release();
+				expect((await drain(a)).at(-1)).toMatchObject({type:"done",reason:"toolUse"});
+				expect((await drain(b)).at(-1)).toMatchObject({type:"done",reason:"stop"});
+			} finally { release(); await runtime.close(); }
+		}, 5000);
+
+		it("does not resume a held prompt from a transcript that moved past its tool turn", async () => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+			);
+			try {
+				const first = await toolTurn(runtime, "use bridge stall", "moved-on");
+				const other = { ...result(first.call, "unrelated", 4), toolCallId: "other-call" };
+				const next = runtime.stream(
+					model,
+					{
+						tools,
+						messages: [
+							...first.context.messages, first.message, result(first.call, "late-result", 2),
+							{ role: "user", content: "newer request", timestamp: 3 }, other,
+						],
+					},
+					{ sessionId: "moved-on", apiKey: MANAGED_AUTH_MARKER },
+				);
+				// Resuming the held prompt would hang (the agent keeps it open); a new prompt answers.
+				expect((await drain(next)).at(-1)).toMatchObject({ type: "done", reason: "stop" });
+				expect(next.message.content.filter((block) => block.type === "text")).toEqual([
+					{ type: "text", text: "late result delivered" },
+				]);
+			} finally {
+				await runtime.close();
+			}
+		}, 5_000);
+
+		it("refuses calls from a prompt whose Pi request was aborted while it keeps running", async () => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+			);
+			try {
+				const controller = new AbortController();
+				const context: Context = { tools, messages: [{ role: "user", content: "use bridge staggered ignore cancel", timestamp: 1 }] };
+				const writer = runtime.stream(model, context, { sessionId: "aborted-held", apiKey: MANAGED_AUTH_MARKER, signal: controller.signal });
+				expect((await drain(writer)).at(-1)).toMatchObject({ type: "done", reason: "toolUse" });
+				controller.abort();
+				// The agent ignores cancel and makes its late call during the close grace.
+				await sleep(400);
+				expect((await runtime.snapshot()).processes[0]?.waitingForTools).toBe(0);
+			} finally {
+				await runtime.close();
+			}
+		}, 5_000);
+
+		it("bounds buffered output by entries and ignores empty chunks", async () => {
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+			);
+			try {
+				const first = await toolTurn(runtime, "use bridge staggered flood", "flood");
+				await waitFor(runtime, (waiting) => waiting === 2);
+				const second = runtime.stream(
+					model,
+					{ tools, messages: [...first.context.messages, first.message, result(first.call, "result-1", 2)] },
+					{ sessionId: "flood", apiKey: MANAGED_AUTH_MARKER },
+				);
+				await drain(second);
+				expect(second.message.content[0]).toMatchObject({ type: "thinking", thinking: "x".repeat(1_024) });
+			} finally {
+				await runtime.close();
+			}
+		}, 5_000);
+
+		it("answers only the expired call when a tool wait runs out, keeping the agent and its saved session", async () => {
+			const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-runtime-timeout-"));
+			const store = new AcpSessionStore(path.join(directory, "sessions.json"));
+			const runtime = new AntigravityRuntime(
+				(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+				"default",
+				store,
+				{ toolTimeoutMs: 200 },
+			);
+			try {
+				const first = await toolTurn(runtime, "use bridge stall", "timeout-kept");
+				const generation = (await runtime.snapshot()).processes[0]?.generation;
+				await waitFor(runtime, (waiting) => waiting === 0);
+				// Well past the wait: the prompt is still running and nothing was torn down.
+				await sleep(300);
+				const idle = await runtime.snapshot();
+				expect(idle.bindings).toBe(1);
+				expect(idle.processes[0]).toMatchObject({ alive: true, generation, waitingForTools: 0 });
+				expect(store.get("timeout-kept")).toBeDefined();
+
+				// Pi's result for the expired call ends that prompt and a new one carries it, on the same agent.
+				const late = runtime.stream(
+					model,
+					{ tools, messages: [...first.context.messages, first.message, result(first.call, "late-result", 2)] },
+					{ sessionId: "timeout-kept", apiKey: MANAGED_AUTH_MARKER },
+				);
+				expect((await drain(late)).at(-1)).toMatchObject({ type: "done", reason: "stop" });
+				expect(late.message.content.filter((block) => block.type === "text")).toEqual([
+					{ type: "text", text: "late result delivered" },
+				]);
+				const after = await runtime.snapshot();
+				expect(after.processes[0]).toMatchObject({ alive: true, generation });
+				expect(store.get("timeout-kept")).toBeDefined();
+			} finally {
+				await runtime.close();
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
+		}, 8_000);
 	});
 
 	it("cancels an ACP prompt while preserving a healthy warm binding", async () => {

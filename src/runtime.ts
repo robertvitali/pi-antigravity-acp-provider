@@ -18,6 +18,7 @@ import {
 } from "./acp/antigravity.js";
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
+import { bindPermissionGuard, withOwnedDispatchGuard } from "./acp/owned-dispatch.js";
 import { AcpSessionStore } from "./acp/session-store.js";
 import {
 	MANAGED_AUTH_MARKER,
@@ -25,11 +26,12 @@ import {
 	PERMISSION_TOOL_NAME,
 } from "./constants.js";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants.js";
-import { mapSessionUpdate } from "./acp/events.js";
+import { type AcpActivity, mapSessionUpdate } from "./acp/events.js";
 import { ensureAntigravityAcpReady } from "./acp/setup.js";
 import { HeadlessOAuthRelay, shouldUseHeadlessOAuth } from "./acp/headless-oauth.js";
 import {
 	PiMcpBridge,
+	bindToolResultGuard,
 	piToolFingerprint,
 	type PiToolInvocation,
 } from "./mcp/bridge.js";
@@ -40,10 +42,18 @@ import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
 
-const TOOL_TIMEOUT_MS = 120_000;
+// Matches Pi's five-minute default for child commands, so a slow but healthy Pi tool is not abandoned.
+const TOOL_TIMEOUT_MS = 300_000;
 const TOOL_BATCH_MS = 100;
+// Same grace the abort paths already give session/cancel before closing.
+const CANCEL_GRACE_MS = 1_500;
+// Bounds what an agent can park while no Pi turn is open to receive it.
+const MAX_PENDING_PI_TOOLS = 32;
+const MAX_BUFFERED_ACTIVITY_CHARS = 64 * 1024;
+const MAX_BUFFERED_ACTIVITY_ENTRIES = 1_024;
 
 type AntigravityModel = Model<"antigravity-acp">;
+export type AntigravityStreamOptions = SimpleStreamOptions & { ownedAssertLive?: () => void };
 
 interface PendingPermission {
 	id: string;
@@ -55,7 +65,50 @@ interface PendingPermission {
 interface PendingPiTool {
 	invocation: PiToolInvocation;
 	resolve: (result: CallToolResult) => void;
-	timer: ReturnType<typeof setTimeout>;
+	timer: ReturnType<typeof setTimeout> | undefined;
+	/** True once the agent has its answer: a result, a timeout or a cancellation. */
+	settled: boolean;
+}
+
+/**
+ * One ACP prompt spans several Pi turns: Pi closes a turn with toolUse, runs the tools, and its
+ * next turn returns the results to the same, still running prompt.
+ * - attached: a Pi turn is open and receives the prompt's output.
+ * - detached: the Pi turn closed with toolUse; Pi is running tools and no turn is open.
+ * - cancelling: session/cancel was sent; nothing more reaches Pi and no call is accepted.
+ * A binding without a prompt is idle.
+ */
+type PromptPhase = "attached" | "detached" | "cancelling";
+
+const PROMPT_TRANSITIONS: Record<PromptPhase, readonly PromptPhase[]> = {
+	attached: ["detached", "cancelling"],
+	detached: ["attached", "cancelling"],
+	cancelling: [],
+};
+
+interface ActivePrompt {
+	closedAssistantFingerprint?: string;
+	pendingDeliveries?: number;
+	closeAfterDelivery?: boolean;
+	phase: PromptPhase;
+	ownedAssertLive?: () => void;
+	/** The Pi turn that last received output; it is finished unless the phase is attached. */
+	writer: PiEventWriter;
+	/** The Pi context that opened that turn. */
+	contextCount: number;
+	contextFingerprint: string;
+	/** Calls waiting for a Pi result, by call ID. */
+	tools: Map<string, PendingPiTool>;
+	/** Calls shown to Pi in that turn, including ones that have settled since. */
+	shown: PendingPiTool[];
+	toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Agent output received while detached, kept (bounded) for the returning Pi turn. */
+	buffered: AcpActivity[];
+	bufferedChars: number;
+	/** Set once, when the prompt enters cancelling. */
+	cancelReason: string | undefined;
+	/** Resolves when the ACP prompt has ended, however it ended. */
+	settled: Promise<void>;
 }
 
 interface Binding {
@@ -68,18 +121,17 @@ interface Binding {
 	messageCount: number;
 	historyFingerprint: string;
 	expectedAssistantFingerprint: string | undefined;
-	pendingContextCount: number;
-	pendingContextFingerprint: string;
 	queue: Promise<void>;
-	writer: PiEventWriter | undefined;
+	queuedTurns: Set<() => boolean>;
+	/** The running ACP prompt; undefined while idle. */
+	prompt: ActivePrompt | undefined;
 	permission: PendingPermission | undefined;
-	pendingTools: Map<string, PendingPiTool>;
-	toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
 	bridge: PiMcpBridge | undefined;
 	toolFingerprint: string;
-	turnCompletion: Promise<void> | undefined;
-	abortRequested: boolean;
 	piSessionId: string | undefined;
+	owned?: boolean;
+	/** A retiring binding cannot serve another turn, even when cleanup failed. */
+	retirement?: Promise<void>;
 	restored: boolean;
 }
 
@@ -116,6 +168,7 @@ export interface RuntimeSnapshot {
 		waitingForTools: number;
 		agentVersion: string | undefined;
 		mcpHttp: boolean;
+		toolOmissionNotices: number;
 		restored: boolean;
 		ignoredStdoutNoiseLines: number;
 		stderrTail?: string;
@@ -123,6 +176,12 @@ export interface RuntimeSnapshot {
 }
 
 export type AntigravityConnectionFactory = (options: AntigravityConnectionOptions) => AntigravityAcpConnection;
+
+/** Test seam; production callers use the defaults. */
+export interface AntigravityRuntimeTuning {
+	toolTimeoutMs?: number;
+	maxPendingPiTools?: number;
+}
 
 export class AntigravityRuntime {
 	private readonly bindings = new Map<string, Promise<Binding>>();
@@ -134,25 +193,30 @@ export class AntigravityRuntime {
 	private readonly sessionStore: AcpSessionStore | undefined;
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
+	private readonly toolTimeoutMs: number;
+	private readonly maxPendingPiTools: number;
 
 	constructor(
 		connectionFactory?: AntigravityConnectionFactory,
 		permissionMode: PermissionMode = "default",
 		sessionStore?: AcpSessionStore,
+		tuning: AntigravityRuntimeTuning = {},
 	) {
+		this.toolTimeoutMs = tuning.toolTimeoutMs ?? TOOL_TIMEOUT_MS;
+		this.maxPendingPiTools = tuning.maxPendingPiTools ?? MAX_PENDING_PI_TOOLS;
 		this.connectionFactory = connectionFactory ?? ((options) => new AntigravityAcpConnection(options));
 		this.ensureAgent = connectionFactory === undefined;
 		this.permissionMode = permissionMode;
 		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 	}
 
-	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
+	stream(model: AntigravityModel, context: Context, options: AntigravityStreamOptions = {}): PiEventWriter {
 		const writer = new PiEventWriter(model);
 		if (options.apiKey !== undefined && options.apiKey !== MANAGED_AUTH_MARKER) {
 			writer.fail(new AntigravityAcpError("auth", "This provider requires subscription OAuth; API keys are disabled"));
 			return writer;
 		}
-		void this.runQueued(model, context, options, writer).catch((error: unknown) => {
+		void withOwnedDispatchGuard(options.ownedAssertLive, () => this.runQueued(model, context, options, writer)).catch((error: unknown) => {
 			writer.fail(error, options.signal?.aborted === true || isAbort(error));
 		});
 		return writer;
@@ -290,9 +354,10 @@ export class AntigravityRuntime {
 					modelId: binding.modelId,
 					alive: binding.connection.process.alive,
 					waitingForPermission: binding.permission !== undefined,
-					waitingForTools: binding.pendingTools.size,
+					waitingForTools: binding.prompt?.tools.size ?? 0,
 					agentVersion: binding.initialize.agentInfo?.version,
 					mcpHttp: binding.initialize.agentCapabilities?.mcpCapabilities?.http === true,
+					toolOmissionNotices: Math.min(binding.bridge?.omissions.length ?? 0, 128),
 					restored: binding.restored,
 					ignoredStdoutNoiseLines: binding.connection.process.ignoredStdoutNoiseLines,
 					...(includeStderr ? { stderrTail: binding.connection.process.stderrTail } : {}),
@@ -318,7 +383,8 @@ export class AntigravityRuntime {
 		this.bindings.clear();
 		for (const binding of this.resolvedBindings) {
 			cancelPermission(binding);
-			cancelPiTools(binding, "Provider shut down before Pi returned the tool result");
+			if (binding.prompt?.ownedAssertLive) this.cancelPrompt(binding, binding.prompt, "Provider shut down");
+			else if (binding.prompt) cancelPiTools(binding.prompt, "Provider shut down before Pi returned the tool result");
 		}
 		this.resolvedBindings.clear();
 		await Promise.allSettled(
@@ -335,97 +401,82 @@ export class AntigravityRuntime {
 	private async runQueued(
 		model: AntigravityModel,
 		context: Context,
-		options: SimpleStreamOptions,
+		options: AntigravityStreamOptions,
 		writer: PiEventWriter,
 	): Promise<void> {
 		this.assertActive();
+		options.ownedAssertLive?.();
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
+		options.ownedAssertLive?.();
 		const persistent = Boolean(options.sessionId);
 		const key = options.sessionId
 			? `sid:${options.sessionId}`
 			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
 		const tools = context.tools ?? [];
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
-		let binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+		let binding = await this.getBinding(key, model, acpModelId, options.apiKey, tools, options.signal);
+		options.ownedAssertLive?.();
 
-		// A permission tool result resumes the still-running ACP prompt rather than
-		// starting a second Antigravity turn.
-		if (binding.permission) {
-			const pending = binding.permission;
-			const result = findPermissionResult(context, pending.id);
-			if (!result) {
-				cancelPermission(binding);
-				await this.dropBinding(key, binding);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-			} else {
-				binding.writer = writer;
-				binding.pendingContextCount = context.messages.length;
-				binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-				binding.permission = undefined;
-				clearTimeout(pending.timer);
-				if (
-					!result.cancelled &&
-					result.optionId &&
-					pending.request.options.some((option) => option.optionId === result.optionId)
-				) {
-					pending.resolve({ outcome: { outcome: "selected", optionId: result.optionId } });
-				} else {
-					pending.resolve({ outcome: { outcome: "cancelled" } });
-				}
-				await this.awaitContinuation(binding, options.signal);
-				return;
-			}
-		}
-
-		if (binding.pendingTools.size > 0) {
-			const results = [...binding.pendingTools.values()].map((pending) => ({
-				pending,
-				message: findToolResult(context, pending.invocation.id, pending.invocation.name),
-			}));
-			if (results.some((result) => result.message === undefined)) {
-				cancelPiTools(binding, "Pi continued without returning every requested tool result");
-				await this.dropBinding(key, binding);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-			} else {
-				binding.writer = writer;
-				binding.pendingContextCount = context.messages.length;
-				binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-				for (const { pending, message } of results) {
-					clearTimeout(pending.timer);
-					binding.pendingTools.delete(pending.invocation.id);
-					pending.resolve(toMcpToolResult(message as ToolResultMessage));
-				}
-				await this.awaitContinuation(binding, options.signal);
-				return;
-			}
-		}
-
-		if (binding.toolFingerprint !== piToolFingerprint(tools)) {
-			await this.dropBinding(key, binding);
-			binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-		}
-
-		const previous = binding.queue;
-		let release!: () => void;
-		binding.queue = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		await previous;
-
-		let completeTurn: (() => void) | undefined;
-		try {
-			this.assertActive();
+		// A Pi turn that arrives while a prompt waits for tool results is either that prompt's
+		// returning turn, which re-attaches to it, or it ends the prompt. It never queues behind a
+		// prompt that is waiting for it.
+		if (binding.retirement) throw new AntigravityAcpError("process_exit", "Antigravity binding is closing");
+		const waiting = binding.prompt;
+		if (waiting?.phase === "detached") {
+			const returned = returningTurn(waiting, context);
 			if (
-				context.messages.length < binding.messageCount ||
-				messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
-					binding.historyFingerprint
+				returned !== undefined &&
+				returned.every(({ pending }) => !pending.settled) &&
+				binding.toolFingerprint === piToolFingerprint(tools) &&
+				options.signal?.aborted !== true
 			) {
-				if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
-				await this.dropBinding(key, binding);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive);
+				await this.awaitPrompt(binding, waiting, options.signal);
+				return;
 			}
-			binding.writer = writer;
+			// A newer request, changed tools, an aborted request or a result for a call the agent
+			// was already told had timed out: the prompt cannot use this turn.
+			this.cancelPrompt(binding, waiting, "Pi continued without returning every requested tool result");
+		}
+
+		let release!: () => void;
+		const fingerprint = piToolFingerprint(tools);
+		for (;;) {
+			options.ownedAssertLive?.();
+			const previous = binding.queue;
+			binding.queue = new Promise<void>(resolve => { release = resolve; });
+			const stillWaiting = () => {
+				if (options.signal?.aborted) return false;
+				try { options.ownedAssertLive?.(); return true; } catch { return false; }
+			};
+			binding.queuedTurns.add(stillWaiting);
+			try { await previous; } finally { binding.queuedTurns.delete(stillWaiting); }
+			let acquired = false;
+			try {
+				this.assertActive();
+				options.signal?.throwIfAborted();
+				options.ownedAssertLive?.();
+				if (binding.retirement) await binding.retirement;
+				const registered = !binding.retirement && this.resolvedBindings.has(binding) && binding.connection.process.alive;
+				const matches = context.messages.length >= binding.messageCount &&
+					messagesFingerprint(context.messages.slice(0, binding.messageCount)) === binding.historyFingerprint;
+				if (registered && matches && binding.toolFingerprint === fingerprint) { acquired = true; break; }
+				if (registered && !matches && binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
+				await this.dropBinding(key, binding);
+			} finally {
+				// Keep the winning slot until its prompt finishes. Replacement must
+				// acquire its own slot, including when another request created it.
+				if (!acquired) release();
+			}
+			binding = await this.getBinding(key, model, acpModelId, options.apiKey, tools, options.signal);
+		}
+		let prompt: ActivePrompt | undefined;
+		let settle: (() => void) | undefined;
+		let acpPromptEnded = false;
+		let onAbort: (() => void) | undefined;
+		try {
 			if (binding.modelId !== acpModelId) {
+				options.ownedAssertLive?.();
 				await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
 				binding.modelId = acpModelId;
 			}
@@ -444,23 +495,47 @@ export class AntigravityRuntime {
 				buildPromptParts(context, fresh, unseenStart),
 				binding.initialize,
 			);
-			binding.pendingContextCount = context.messages.length;
-			binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-			binding.turnCompletion = new Promise<void>((resolve) => {
-				completeTurn = resolve;
+			if (options.signal?.aborted) throw abortError();
+			options.ownedAssertLive?.();
+			const started: ActivePrompt = {
+				phase: "attached",
+				...(options.ownedAssertLive ? {ownedAssertLive: options.ownedAssertLive} : {}),
+				writer,
+				contextCount: context.messages.length,
+				contextFingerprint: messagesFingerprint(context.messages),
+				tools: new Map(),
+				shown: [],
+				toolBatchTimer: undefined,
+				buffered: [],
+				bufferedChars: 0,
+				cancelReason: undefined,
+				settled: new Promise<void>((resolve) => {
+					settle = resolve;
+				}),
+			};
+			prompt = started;
+			binding.owned = Boolean(options.ownedAssertLive);
+			binding.prompt = started;
+			const owner = binding;
+			// The same listener covers every later phase of this prompt, including while detached.
+			onAbort = () => {
+				if (started.writer === writer) this.cancelPrompt(owner, started, "The Pi request was aborted");
+			};
+			options.signal?.addEventListener("abort", onAbort, { once: true });
+			options.ownedAssertLive?.();
+			const response = await binding.connection.prompt({
+				sessionId: binding.session.sessionId,
+				prompt: parts.prompt,
 			});
-			const response = await binding.connection.prompt(
-				{ sessionId: binding.session.sessionId, prompt: parts.prompt },
-				options.signal,
-			);
-			const activeWriter = binding.writer ?? writer;
-			if (binding.abortRequested) throw abortError();
+			acpPromptEnded = true;
+			if (started.cancelReason !== undefined) throw abortError();
+			const activeWriter = started.writer;
 			const usage = usageFromPrompt(response);
 			activeWriter.message.usage = usage;
 			this.metrics.record(response, usage);
 			activeWriter.message.rawStopReason = response.stopReason;
-			binding.messageCount = binding.pendingContextCount || parts.messageCount;
-			binding.historyFingerprint = binding.pendingContextFingerprint;
+			binding.messageCount = started.contextCount || parts.messageCount;
+			binding.historyFingerprint = started.contextFingerprint;
 			binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
 			this.persistBinding(binding);
 			switch (response.stopReason) {
@@ -474,53 +549,180 @@ export class AntigravityRuntime {
 					activeWriter.done("stop");
 			}
 		} catch (error) {
-			binding.writer?.fail(error, isAbort(error));
+			// A cancelled prompt reports the cancellation, even when the agent ignored
+			// session/cancel and the forced close rejected the prompt instead.
+			const failure = prompt?.cancelReason !== undefined && !isAbort(error) ? abortError() : error;
+			(prompt?.writer ?? writer).fail(failure, isAbort(failure));
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
-			throw error;
+			throw failure;
 		} finally {
-			completeTurn?.();
-			binding.turnCompletion = undefined;
-			binding.abortRequested = false;
-			binding.writer = undefined;
-			release();
+			if (onAbort) options.signal?.removeEventListener("abort", onAbort);
+			try {
+			if (prompt) {
+				if (prompt.ownedAssertLive && !acpPromptEnded && binding.connection.process.alive) {
+					await this.dropBinding(key, binding);
+				}
+				// Calls still outstanding belonged to this ACP prompt; a later Pi result starts a new one.
+				cancelPiTools(prompt, "The Antigravity turn ended before Pi returned the tool result");
+				if (binding.prompt === prompt) binding.prompt = undefined;
+				this.keepClosedToolTurn(binding, prompt);
+			}
+			} finally {
+				settle?.();
+				release();
+			}
 			if (!persistent) await this.dropBinding(key, binding);
 		}
 	}
 
-	private async awaitContinuation(binding: Binding, signal?: AbortSignal): Promise<void> {
-		const completion = binding.turnCompletion ?? Promise.resolve();
-		if (!signal) {
-			await completion;
+	/** The only place a prompt changes phase. */
+	private transition(prompt: ActivePrompt, to: PromptPhase): void {
+		if (!PROMPT_TRANSITIONS[prompt.phase].includes(to)) {
+			throw new AntigravityAcpError("protocol", `Invalid Antigravity prompt transition ${prompt.phase} -> ${to}`);
+		}
+		prompt.phase = to;
+	}
+
+	/** Closes the open Pi turn with toolUse; the prompt keeps running without a Pi turn. */
+	private closeToolTurn(binding: Binding, prompt: ActivePrompt): void {
+		if (prompt.phase !== "attached") return;
+		if (prompt.pendingDeliveries) { prompt.closeAfterDelivery = true; return; }
+		prompt.closeAfterDelivery = false;
+		prompt.writer.done("toolUse");
+		prompt.closedAssistantFingerprint = messageFingerprint(prompt.writer.message);
+		this.transition(prompt, "detached");
+		// A competitor that arrived before toolUse is already queued behind this prompt.
+		// It cannot be the returning turn: Pi had not yet received the tool call.
+		for (const stillWaiting of binding.queuedTurns) {
+			if (stillWaiting()) {
+				this.cancelPrompt(binding, prompt, "A queued Pi turn superseded this tool turn");
+				break;
+			}
+		}
+	}
+
+	/** Re-attaches the Pi turn that returns the closed tool turn's results. */
+	private attachTurn(
+		binding: Binding,
+		prompt: ActivePrompt,
+		writer: PiEventWriter,
+		context: Context,
+		returned: ReturnedResult[],
+		assertLive?: () => void,
+	): void {
+		const results = returned.map(({ pending, message }) => ({ pending, result: toMcpToolResult(message) }));
+		assertLive?.();
+		if (prompt.ownedAssertLive && !assertLive) throw abortError();
+		if (assertLive) { binding.owned = true; prompt.ownedAssertLive = assertLive; }
+		this.transition(prompt, "attached");
+		prompt.writer = writer;
+		prompt.contextCount = context.messages.length;
+		prompt.contextFingerprint = messagesFingerprint(context.messages);
+		for (const activity of prompt.buffered) applyActivity(writer, activity);
+		prompt.buffered = [];
+		prompt.bufferedChars = 0;
+		// Calls the agent made while no Pi turn was open join this turn.
+		const held = [...prompt.tools.values()].filter((pending) => !prompt.shown.includes(pending));
+		prompt.shown = [];
+		for (const pending of held) {
+			// The tool wait starts when Pi first sees the call, not when it was held.
+			clearTimeout(pending.timer);
+			pending.timer = this.armToolTimer(prompt, pending.invocation.id);
+			prompt.shown.push(pending);
+			writer.toolCall(pending.invocation.id, pending.invocation.name, pending.invocation.arguments);
+		}
+		prompt.pendingDeliveries = assertLive ? results.length : 0;
+		if (held.length > 0) this.closeToolTurn(binding, prompt);
+		for (const { pending, result } of results) {
+			assertLive?.();
+			clearTimeout(pending.timer);
+			prompt.tools.delete(pending.invocation.id);
+			pending.settled = true;
+			if (assertLive) bindToolResultGuard(result, () => {
+				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") throw abortError();
+				assertLive();
+			}, () => {
+				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") return;
+				prompt.pendingDeliveries = Math.max(0, (prompt.pendingDeliveries ?? 0) - 1);
+				if (!prompt.pendingDeliveries && prompt.closeAfterDelivery) this.closeToolTurn(binding, prompt);
+			}, () => {
+				if (binding.prompt === prompt && prompt.writer === writer) {
+					this.cancelPrompt(binding, prompt, "Pi tool result delivery failed");
+				}
+			});
+			pending.resolve(result);
+		}
+	}
+
+	/**
+	 * The one way a running prompt is ended early: stop serving it, ask the agent to cancel and,
+	 * if the prompt has not ended within the grace, close the agent.
+	 */
+	private cancelPrompt(binding: Binding, prompt: ActivePrompt, reason: string): void {
+		if (prompt.phase === "cancelling" || binding.prompt !== prompt) return;
+		this.transition(prompt, "cancelling");
+		prompt.cancelReason = reason;
+		// A tool error is itself a continuation. For owned turns, settle replies
+		// only after ACP has acknowledged the prompt ending or its process exited.
+		if (!prompt.ownedAssertLive) cancelPiTools(prompt, reason);
+		prompt.buffered = [];
+		prompt.bufferedChars = 0;
+		void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
+		// Unregister before closing, so a queued turn never reuses this connection in the
+		// window between transport close and process exit.
+		const closeTimer = setTimeout(() => {
+			void this.dropBinding(binding.key, binding).catch(() => undefined);
+		}, CANCEL_GRACE_MS);
+		closeTimer.unref?.();
+		void prompt.settled.finally(() => clearTimeout(closeTimer));
+	}
+
+	/**
+	 * A prompt cancelled after Pi closed a tool turn leaves that turn in a surviving agent's
+	 * session, so the next prompt sends only what follows it. In memory only: the saved record
+	 * moves when a later prompt completes.
+	 */
+	private keepClosedToolTurn(binding: Binding, prompt: ActivePrompt): void {
+		if (
+			prompt.cancelReason === undefined ||
+			prompt.writer.message.stopReason !== "toolUse" ||
+			!binding.connection.process.alive ||
+			!this.resolvedBindings.has(binding)
+		) {
 			return;
 		}
-		let killTimer: ReturnType<typeof setTimeout> | undefined;
-		const abort = () => {
-			if (binding.abortRequested) return;
-			binding.abortRequested = true;
-			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
-			killTimer = setTimeout(() => void binding.connection.close(), 1_500);
-		};
-		if (signal.aborted) abort();
-		else signal.addEventListener("abort", abort, { once: true });
 		try {
-			await completion;
+			const expected = prompt.closedAssistantFingerprint;
+			if (expected === undefined) return;
+			binding.messageCount = prompt.contextCount;
+			binding.historyFingerprint = prompt.contextFingerprint;
+			binding.expectedAssistantFingerprint = expected;
+		} catch {
+			// Leave the cursor unchanged; the next prompt then resends the turn.
+		}
+	}
+
+	private async awaitPrompt(binding: Binding, prompt: ActivePrompt, signal?: AbortSignal): Promise<void> {
+		if (!signal) {
+			await prompt.settled;
+			return;
+		}
+		const writer = prompt.writer;
+		const onAbort = () => {
+			if (prompt.writer === writer) this.cancelPrompt(binding, prompt, "The Pi request was aborted");
+		};
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			await prompt.settled;
 		} finally {
-			signal.removeEventListener("abort", abort);
-			if (killTimer) clearTimeout(killTimer);
+			signal.removeEventListener("abort", onAbort);
 		}
 	}
 
 	private findContinuationKey(context: Context): string | undefined {
 		for (const binding of this.resolvedBindings) {
-			if (binding.permission && findPermissionResult(context, binding.permission.id)) return binding.key;
-			if (
-				binding.pendingTools.size > 0 &&
-				[...binding.pendingTools.values()].every((pending) =>
-					findToolResult(context, pending.invocation.id, pending.invocation.name),
-				)
-			) {
-				return binding.key;
-			}
+			if (binding.prompt?.phase === "detached" && returningTurn(binding.prompt, context)) return binding.key;
 		}
 		return undefined;
 	}
@@ -530,14 +732,18 @@ export class AntigravityRuntime {
 		model: AntigravityModel,
 		acpModelId: string,
 		apiKey: string | undefined,
-		writer: PiEventWriter,
 		tools: Context["tools"],
 		signal?: AbortSignal,
 	): Promise<Binding> {
 		this.assertActive();
 		const existing = this.bindings.get(key);
-		if (existing) return existing;
-		const created = this.createBinding(key, model, acpModelId, apiKey, writer, tools ?? [], signal).catch((error) => {
+		if (existing) {
+			const binding = await existing;
+			if (!binding.retirement) return binding;
+			await binding.retirement;
+			return this.getBinding(key, model, acpModelId, apiKey, tools, signal);
+		}
+		const created = this.createBinding(key, model, acpModelId, apiKey, tools ?? [], signal).catch((error) => {
 			this.bindings.delete(key);
 			throw error;
 		});
@@ -550,7 +756,6 @@ export class AntigravityRuntime {
 		model: AntigravityModel,
 		acpModelId: string,
 		apiKey: string | undefined,
-		writer: PiEventWriter,
 		tools: NonNullable<Context["tools"]>,
 		signal?: AbortSignal,
 	): Promise<Binding> {
@@ -571,7 +776,8 @@ export class AntigravityRuntime {
 			if (tools.length > 0 && initialize.agentCapabilities?.mcpCapabilities?.http === true) {
 				bridge = new PiMcpBridge({
 					tools,
-					onCall: (invocation) => this.requestPiTool(binding, invocation),
+					onCall: (invocation, signal) => this.requestPiTool(binding, invocation, signal),
+					getToolDeliveryGuard: () => this.receiptGuard(binding),
 				});
 				mcpServer = await bridge.start();
 			}
@@ -621,17 +827,12 @@ export class AntigravityRuntime {
 				messageCount: restored && saved ? saved.messageCount : 0,
 				historyFingerprint: restored && saved ? saved.historyFingerprint : messagesFingerprint([]),
 				expectedAssistantFingerprint: restored ? saved?.expectedAssistantFingerprint : undefined,
-				pendingContextCount: 0,
-				pendingContextFingerprint: messagesFingerprint([]),
 				queue: Promise.resolve(),
-				writer,
+				queuedTurns: new Set(),
+				prompt: undefined,
 				permission: undefined,
-				pendingTools: new Map(),
-				toolBatchTimer: undefined,
 				bridge,
 				toolFingerprint: piToolFingerprint(tools),
-				turnCompletion: undefined,
-				abortRequested: false,
 				piSessionId,
 				restored,
 			};
@@ -640,11 +841,11 @@ export class AntigravityRuntime {
 			this.resolvedBindings.add(createdBinding);
 			void connection.process.exited.then(() => {
 				cancelPermission(createdBinding);
-				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
+				if (createdBinding.prompt) cancelPiTools(createdBinding.prompt, "Antigravity process exited before Pi returned the tool result");
 				this.resolvedBindings.delete(createdBinding);
 				void bridge?.close();
 				const current = this.bindings.get(key);
-				if (current) void current.then((value) => value === createdBinding && this.bindings.delete(key));
+				if (current) void current.then((value) => value === createdBinding && this.bindings.get(key) === current && this.bindings.delete(key));
 			});
 			return createdBinding;
 		} catch (error) {
@@ -672,62 +873,143 @@ export class AntigravityRuntime {
 	private requestPiTool(
 		binding: Binding | undefined,
 		invocation: PiToolInvocation,
+		signal?: AbortSignal,
 	): Promise<CallToolResult> {
-		if (!binding?.writer || binding.writer.finished || binding.permission) {
-			return Promise.resolve({
-				content: [{ type: "text", text: "Pi cannot accept this tool call in the current turn" }],
-				isError: true,
-			});
+		const prompt = binding?.prompt;
+		if (!binding || !prompt || prompt.phase === "cancelling" || binding.permission || signal?.aborted) {
+			return Promise.resolve(toolFailure("Pi cannot accept this tool call in the current turn"));
+		}
+		if (prompt.tools.size >= this.maxPendingPiTools) {
+			return Promise.resolve(toolFailure("Too many Pi tool calls are already waiting in this turn"));
 		}
 		return new Promise<CallToolResult>((resolve) => {
-			const timer = setTimeout(() => {
-				if (!binding.pendingTools.delete(invocation.id)) return;
-				resolve({ content: [{ type: "text", text: "Pi tool call timed out" }], isError: true });
-			}, TOOL_TIMEOUT_MS);
-			timer.unref();
-			binding.pendingTools.set(invocation.id, { invocation, resolve, timer });
-			binding.writer?.toolCall(invocation.id, invocation.name, invocation.arguments);
-			if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
-			binding.toolBatchTimer = setTimeout(() => {
-				binding.toolBatchTimer = undefined;
-				binding.writer?.done("toolUse");
+			const pending: PendingPiTool = {
+				invocation,
+				resolve,
+				timer: prompt.phase === "attached" ? this.armToolTimer(prompt, invocation.id) : undefined,
+				settled: false,
+			};
+			prompt.tools.set(invocation.id, pending);
+			if (prompt.phase === "detached") {
+				// The Pi tool turn already closed: hold the call for the returning Pi turn, and
+				// release it if the agent abandons the MCP request first.
+				signal?.addEventListener(
+					"abort",
+					() => {
+						if (prompt.shown.includes(pending) || prompt.tools.get(invocation.id) !== pending) return;
+						clearTimeout(pending.timer);
+						prompt.tools.delete(invocation.id);
+						pending.settled = true;
+						resolve(toolFailure("The tool call was cancelled"));
+					},
+					{ once: true },
+				);
+				return;
+			}
+			prompt.shown.push(pending);
+			prompt.writer.toolCall(invocation.id, invocation.name, invocation.arguments);
+			if (prompt.toolBatchTimer) clearTimeout(prompt.toolBatchTimer);
+			prompt.toolBatchTimer = setTimeout(() => {
+				prompt.toolBatchTimer = undefined;
+				this.closeToolTurn(binding, prompt);
 			}, TOOL_BATCH_MS);
-			binding.toolBatchTimer.unref();
+			prompt.toolBatchTimer.unref();
 		});
+	}
+
+	/**
+	 * A tool wait that expires only answers that call: the agent learns its tool timed out and
+	 * decides what to do, and the prompt keeps running. If Pi returns the result later, that
+	 * turn ends the prompt and a new one carries the result.
+	 */
+	private armToolTimer(prompt: ActivePrompt, id: string): ReturnType<typeof setTimeout> {
+		const timer = setTimeout(() => {
+			const pending = prompt.tools.get(id);
+			if (!pending || pending.timer !== timer) return;
+			if (prompt.ownedAssertLive) {
+				for (const binding of this.resolvedBindings) {
+					if (binding.prompt === prompt) { this.cancelPrompt(binding, prompt, "Pi tool call timed out"); break; }
+				}
+				return;
+			}
+			prompt.tools.delete(id);
+			pending.settled = true;
+			pending.resolve(toolFailure("Pi tool call timed out"));
+		}, this.toolTimeoutMs);
+		timer.unref();
+		return timer;
+	}
+
+	private receiptGuard(binding: Binding | undefined): (() => void) | undefined {
+		if (!binding?.owned) return undefined;
+		const prompt = binding.prompt;
+		const writer = prompt?.writer;
+		const assertLive = prompt?.phase === "attached" ? prompt.ownedAssertLive : undefined;
+		return () => {
+			if (!prompt || !assertLive || binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") throw abortError();
+			assertLive();
+		};
 	}
 
 	private requestPermission(
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
-		if (!binding?.writer || binding.writer.finished || binding.permission ||
+		// Same eligibility as an MCP call: a running prompt may ask while no Pi turn is open.
+		const prompt = binding?.prompt;
+		if (!binding || !prompt || prompt.phase === "cancelling" || binding.permission ||
 			request.sessionId !== binding.session.sessionId || !binding.bridge?.permitsAcpTool(request.toolCall._meta)) {
-			return Promise.resolve({ outcome: { outcome: "cancelled" } });
+			return Promise.resolve(bindPermissionGuard({ outcome: { outcome: "cancelled" } }, this.receiptGuard(binding)));
 		}
 		// Permission here only admits a call into our authenticated MCP bridge.
 		// Pi retains authority to execute and approve the actual supplied tool.
 		const once = request.options.find((option) => option.kind === "allow_once");
-		return Promise.resolve(once
+		const decision: RequestPermissionResponse = once
 			? { outcome: { outcome: "selected", optionId: once.optionId } }
-			: { outcome: { outcome: "cancelled" } });
+			: { outcome: { outcome: "cancelled" } };
+		return Promise.resolve(bindPermissionGuard(decision, this.receiptGuard(binding)));
 	}
 
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
-		if (!binding || notification.sessionId !== binding.session.sessionId || !binding.writer) return;
-		for (const activity of mapSessionUpdate(notification)) {
-			if (activity.type === "text") binding.writer.text(activity.delta);
-			else if (activity.type === "thought") binding.writer.thinking(activity.delta);
-			else if (activity.type === "tool" || activity.type === "plan") binding.writer.thinking(activity.text);
+		const prompt = binding?.prompt;
+		if (!binding || !prompt || notification.sessionId !== binding.session.sessionId) return;
+		const activities = mapSessionUpdate(notification);
+		if (prompt.phase === "attached") {
+			for (const activity of activities) applyActivity(prompt.writer, activity);
+			return;
+		}
+		if (prompt.phase !== "detached") return;
+		for (const activity of activities) {
+			if (activity.type === "unknown") continue;
+			const size = activity.type === "text" || activity.type === "thought" ? activity.delta.length : activity.text.length;
+			// The writer ignores empty chunks, so they are never kept.
+			if (size === 0) continue;
+			if (
+				prompt.buffered.length >= MAX_BUFFERED_ACTIVITY_ENTRIES ||
+				prompt.bufferedChars + size > MAX_BUFFERED_ACTIVITY_CHARS
+			) {
+				return;
+			}
+			prompt.bufferedChars += size;
+			prompt.buffered.push(activity);
 		}
 	}
 
-	private async dropBinding(key: string, binding: Binding): Promise<void> {
+	private dropBinding(key: string, binding: Binding): Promise<void> {
+		return binding.retirement ??= Promise.resolve().then(() => this.retireBinding(key, binding));
+	}
+
+	private async retireBinding(key: string, binding: Binding): Promise<void> {
 		const current = this.bindings.get(key);
-		if (current && (await current) === binding) this.bindings.delete(key);
-		this.resolvedBindings.delete(binding);
+		if (binding.owned || binding.prompt?.ownedAssertLive) {
+			await binding.connection.close();
+			if (binding.connection.process.alive) throw new AntigravityAcpError("process_exit", "Owned agent cleanup unverified");
+		}
 		cancelPermission(binding);
-		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
+		if (binding.prompt) cancelPiTools(binding.prompt, "Antigravity session closed before Pi returned the tool result");
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
+		this.resolvedBindings.delete(binding);
+		if (current && (await current) === binding && this.bindings.get(key) === current) this.bindings.delete(key);
 	}
 
 	private assertActive(): void {
@@ -796,35 +1078,6 @@ function permissionView(permission: PendingPermission): PermissionView {
 	};
 }
 
-function findPermissionResult(context: Context, requestId: string): PermissionToolResult | undefined {
-	for (let index = context.messages.length - 1; index >= 0; index--) {
-		const message = context.messages[index];
-		if (
-			message?.role !== "toolResult" ||
-			message.toolName !== PERMISSION_TOOL_NAME ||
-			message.toolCallId !== requestId
-		) {
-			continue;
-		}
-		const details = message.details as Partial<PermissionToolResult> | undefined;
-		if (
-			details?.kind === PERMISSION_RESULT_KIND &&
-			details.requestId === requestId &&
-			typeof details.cancelled === "boolean"
-		) {
-			return details as PermissionToolResult;
-		}
-		// A missing/disabled tool or malformed output is an immediate denial,
-		// never an implicit approval and never a hung ACP request.
-		return {
-			kind: PERMISSION_RESULT_KIND,
-			requestId,
-			cancelled: true,
-		};
-	}
-	return undefined;
-}
-
 function messagesFingerprint(messages: Context["messages"]): string {
 	const fingerprints = messages.map(messageFingerprint);
 	return createHash("sha256").update(fingerprints.join("\n")).digest("hex");
@@ -865,6 +1118,36 @@ function canonicalJson(value: unknown): string {
 	return JSON.stringify(value) ?? "null";
 }
 
+interface ReturnedResult {
+	pending: PendingPiTool;
+	message: ToolResultMessage;
+}
+
+/**
+ * The results for every call Pi was shown, when the context is exactly the closed Pi tool turn
+ * (its unchanged prefix, then its assistant message) followed only by tool results. Otherwise
+ * undefined. A call may have settled meanwhile; the caller decides whether the prompt can resume.
+ */
+function returningTurn(prompt: ActivePrompt, context: Context): ReturnedResult[] | undefined {
+	const turnStart = prompt.contextCount;
+	const messages = context.messages;
+	if (prompt.shown.length === 0 || messages.length <= turnStart + 1 || messages[turnStart]?.role !== "assistant") {
+		return undefined;
+	}
+	if (messagesFingerprint(messages.slice(0, turnStart)) !== prompt.contextFingerprint) return undefined;
+	if (messageFingerprint(messages[turnStart]!) !== prompt.closedAssistantFingerprint) return undefined;
+	const tail = messages.slice(turnStart + 1);
+	if (tail.length !== prompt.shown.length || !tail.every((message) => message.role === "toolResult")) return undefined;
+	if (new Set(tail.map((message) => message.role === "toolResult" ? `${message.toolCallId}\0${message.toolName}` : "")).size !== tail.length) return undefined;
+	const results: ReturnedResult[] = [];
+	for (const pending of prompt.shown) {
+		const message = findToolResult({ ...context, messages: tail }, pending.invocation.id, pending.invocation.name);
+		if (!message) return undefined;
+		results.push({ pending, message });
+	}
+	return results;
+}
+
 function findToolResult(
 	context: Context,
 	toolCallId: string,
@@ -894,6 +1177,12 @@ function toMcpToolResult(message: ToolResultMessage): CallToolResult {
 	};
 }
 
+function applyActivity(writer: PiEventWriter, activity: AcpActivity): void {
+	if (activity.type === "text") writer.text(activity.delta);
+	else if (activity.type === "thought") writer.thinking(activity.delta);
+	else if (activity.type === "tool" || activity.type === "plan") writer.thinking(activity.text);
+}
+
 function cancelPermission(binding: Binding): void {
 	if (!binding.permission) return;
 	clearTimeout(binding.permission.timer);
@@ -901,14 +1190,19 @@ function cancelPermission(binding: Binding): void {
 	binding.permission = undefined;
 }
 
-function cancelPiTools(binding: Binding, reason: string): void {
-	if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
-	binding.toolBatchTimer = undefined;
-	for (const pending of binding.pendingTools.values()) {
+function cancelPiTools(prompt: ActivePrompt, reason: string): void {
+	if (prompt.toolBatchTimer) clearTimeout(prompt.toolBatchTimer);
+	prompt.toolBatchTimer = undefined;
+	for (const pending of prompt.tools.values()) {
 		clearTimeout(pending.timer);
-		pending.resolve({ content: [{ type: "text", text: reason }], isError: true });
+		pending.settled = true;
+		pending.resolve(toolFailure(reason));
 	}
-	binding.pendingTools.clear();
+	prompt.tools.clear();
+}
+
+function toolFailure(text: string): CallToolResult {
+	return { content: [{ type: "text", text }], isError: true };
 }
 
 async function raceAuthentication<T>(

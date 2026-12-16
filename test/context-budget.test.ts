@@ -52,6 +52,18 @@ function promptTexts(prompt: unknown[]): string[] {
 }
 
 describe("prompt context budget", () => {
+	it("fits retained result fences and preserves text/call/text ordering", () => {
+		const {prompt} = buildPromptParts({messages: [
+			{role: "user", content: "current", timestamp: 1},
+			assistant([{type:"text", text:"before call"}, {type:"toolCall", id:"call-1", name:"read", arguments:{}}, {type:"text", text:"after call"}]),
+			toolResult("`".repeat(32_000) + "useful result suffix"),
+		]}, true);
+		const text = resourceText(prompt[0]);
+		expect(text.length).toBeLessThanOrEqual(LIMIT);
+		expect(text).toContain("useful result suffix");
+		expect(text).toContain("Tool result (read id=call-1)");
+		expect(text).toMatch(/before call[\s\S]*tool call read id=call-1[\s\S]*after call/);
+	});
 	it("keeps complete Pi instructions and the latest request when prior history is oversized", () => {
 		const systemPrompt = "SYSTEM_CANARY_BOUNDARY\nKeep every Pi rule.\nSYSTEM_CANARY_END";
 		const context: Context = {

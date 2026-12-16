@@ -5,6 +5,7 @@ export const DEFAULT_MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export interface BoundedNdjsonOptions {
 	maxFrameBytes?: number;
 	onProtocolError?: (error: Error) => void;
+	beforeWrite?: (message: AnyMessage) => void;
 	onCompatibilityNoise?: (line: string) => void;
 	closeOnProtocolError?: boolean;
 }
@@ -80,6 +81,7 @@ export function boundedNdjsonStream(
 			}
 			const writer = output.getWriter();
 			try {
+				options.beforeWrite?.(message);
 				await writer.write(bytes);
 			} finally {
 				writer.releaseLock();

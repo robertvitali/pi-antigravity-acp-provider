@@ -17,10 +17,13 @@ import {
 
 import { PACKAGE_VERSION } from "../constants.js";
 import { boundedNdjsonStream } from "./bounded-stream.js";
+import { assertOwnedDispatch } from "./owned-dispatch.js";
 import { abortError, AntigravityAcpError, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
+// One model response, including time before its first token.
+const PROMPT_TIMEOUT_MS = 30 * 60_000;
 
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
@@ -96,6 +99,10 @@ export class AntigravityAcpConnection {
 		void this.processFailure.catch(() => undefined);
 		const stream = boundedNdjsonStream(this.process.output, this.process.input, {
 			...(options.maxFrameBytes === undefined ? {} : { maxFrameBytes: options.maxFrameBytes }),
+			beforeWrite: message => {
+				try { assertOwnedDispatch(message); }
+				catch (error) { void this.process.close(); throw error; }
+			},
 			onCompatibilityNoise: () => this.process.recordCompatibilityNoise(),
 			onProtocolError: (error) => {
 				rejectProtocolFailure(error);
@@ -261,7 +268,7 @@ export class AntigravityAcpConnection {
 			if (signal?.aborted) throw abortError();
 		}
 		const pending = this.connection.prompt(request);
-		if (!signal) return this.withDeadline(pending, 10 * 60_000, "session/prompt");
+		if (!signal) return this.withDeadline(pending, PROMPT_TIMEOUT_MS, "session/prompt");
 
 		return new Promise<PromptResponse>((resolve, reject) => {
 			let settled = false;
@@ -283,7 +290,7 @@ export class AntigravityAcpConnection {
 				}, 1_500);
 			};
 			signal.addEventListener("abort", onAbort, { once: true });
-			this.withDeadline(pending, 10 * 60_000, "session/prompt").then(
+			this.withDeadline(pending, PROMPT_TIMEOUT_MS, "session/prompt").then(
 				(value) => {
 					if (aborting) finish(() => reject(abortError()));
 					else finish(() => resolve(value));
