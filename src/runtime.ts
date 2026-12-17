@@ -181,6 +181,9 @@ export type AntigravityConnectionFactory = (options: AntigravityConnectionOption
 export interface AntigravityRuntimeTuning {
 	toolTimeoutMs?: number;
 	maxPendingPiTools?: number;
+	/** agy CLI route only: the directory of Pi tool description files whose
+	 * reads may be allowed. Unset, no native read is ever allowed. */
+	toolSchemaDir?: string;
 }
 
 export class AntigravityRuntime {
@@ -195,6 +198,7 @@ export class AntigravityRuntime {
 	private permissionMode: PermissionMode;
 	private readonly toolTimeoutMs: number;
 	private readonly maxPendingPiTools: number;
+	private readonly toolSchemaDir: string | undefined;
 
 	constructor(
 		connectionFactory?: AntigravityConnectionFactory,
@@ -204,6 +208,7 @@ export class AntigravityRuntime {
 	) {
 		this.toolTimeoutMs = tuning.toolTimeoutMs ?? TOOL_TIMEOUT_MS;
 		this.maxPendingPiTools = tuning.maxPendingPiTools ?? MAX_PENDING_PI_TOOLS;
+		this.toolSchemaDir = tuning.toolSchemaDir;
 		this.connectionFactory = connectionFactory ?? ((options) => new AntigravityAcpConnection(options));
 		this.ensureAgent = connectionFactory === undefined;
 		this.permissionMode = permissionMode;
@@ -958,7 +963,9 @@ export class AntigravityRuntime {
 		// Same eligibility as an MCP call: a running prompt may ask while no Pi turn is open.
 		const prompt = binding?.prompt;
 		if (!binding || !prompt || prompt.phase === "cancelling" || binding.permission ||
-			request.sessionId !== binding.session.sessionId || !binding.bridge?.permitsAcpTool(request.toolCall._meta)) {
+			request.sessionId !== binding.session.sessionId || !binding.bridge ||
+			!(binding.bridge.permitsAcpTool(request.toolCall._meta) ||
+				(this.toolSchemaDir !== undefined && binding.bridge.permitsSchemaRead(request.toolCall, this.toolSchemaDir)))) {
 			return Promise.resolve(bindPermissionGuard({ outcome: { outcome: "cancelled" } }, this.receiptGuard(binding)));
 		}
 		// Permission here only admits a call into our authenticated MCP bridge.

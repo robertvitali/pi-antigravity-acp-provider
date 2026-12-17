@@ -412,6 +412,32 @@ describe("AntigravityRuntime", () => {
 		} finally { await runtime.close(); }
 	});
 
+	const schemaDir = "/profile/mcp/pi-bridge";
+	it.each([
+		["schema-read", `${schemaDir}/pi_echo.json`, schemaDir, "Decision: selected:allow-once"],
+		["schema-read", `${schemaDir}/pi_other.json`, schemaDir, "Decision: cancelled"],
+		["schema-read", `${schemaDir}/sub/pi_echo.json`, schemaDir, "Decision: cancelled"],
+		["schema-read", `${schemaDir}/../pi-bridge/pi_echo.json`, schemaDir, "Decision: cancelled"],
+		["schema-read", "mcp/pi-bridge/pi_echo.json", schemaDir, "Decision: cancelled"],
+		["schema-read", "/elsewhere/pi_echo.json", schemaDir, "Decision: cancelled"],
+		["schema-read-extra", `${schemaDir}/pi_echo.json`, schemaDir, "Decision: cancelled"],
+		["schema-read-execute", `${schemaDir}/pi_echo.json`, schemaDir, "Decision: cancelled"],
+		["schema-read", `${schemaDir}/pi_echo.json`, undefined, "Decision: cancelled"],
+	])("allows a native read only of a registered Pi tool description: %s %s (dir %s)", async (scenario, file, directory, expected) => {
+		const runtime = new AntigravityRuntime(
+			(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent, scenario, file] }),
+			"default", undefined, directory === undefined ? {} : { toolSchemaDir: directory },
+		);
+		try {
+			const writer = runtime.stream(model, {
+				tools: [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }],
+				messages: [{ role: "user", content: "permission", timestamp: 1 }],
+			}, { sessionId: "schema-session", apiKey: MANAGED_AUTH_MARKER });
+			for await (const _event of writer.stream) { /* drain */ }
+			expect(writer.message.content).toEqual([{ type: "text", text: expected }]);
+		} finally { await runtime.close(); }
+	});
+
 	it("round-trips an MCP call through a genuine Pi tool call", async () => {
 		const runtime = new AntigravityRuntime(
 			(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),

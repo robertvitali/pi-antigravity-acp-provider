@@ -41,7 +41,7 @@ for await (const line of rl) {
 	}
 	if (id === "permission-1" && method === undefined && permissionPromptId !== undefined) {
 		let decision = message.result?.outcome?.outcome ?? "cancelled";
-		if (scenario?.startsWith("bridge-permission") && decision === "selected") decision += `:${message.result.outcome.optionId}`;
+		if ((scenario?.startsWith("bridge-permission") || scenario?.startsWith("schema-read")) && decision === "selected") decision += `:${message.result.outcome.optionId}`;
 		send({
 			jsonrpc: "2.0",
 			method: "session/update",
@@ -259,7 +259,8 @@ for await (const line of rl) {
 				method: "session/request_permission",
 				params: {
 					sessionId: params.sessionId,
-					toolCall: { toolCallId: "native-tool-1", title: "Run native command", kind: "execute",
+					toolCall: { toolCallId: "native-tool-1", title: "Run native command", kind: scenario === "schema-read-execute" ? "execute" : scenario?.startsWith("schema-read") ? "read" : "execute",
+						...(scenario?.startsWith("schema-read") ? { rawInput: scenario === "schema-read-extra" ? { Path: process.argv[3], CommandLine: "ls" } : { Path: process.argv[3] } } : {}),
 						...((scenario?.startsWith("bridge-permission") || scenario === "orphan-permission") ? { _meta: { is_mcp_tool_call: true, mcp: { server: "pi-bridge", tool: scenario === "bridge-permission-unknown" ? "pi_unregistered" : "pi_echo" } } } : {}),
 					},
 					options: [

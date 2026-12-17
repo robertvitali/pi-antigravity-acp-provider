@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { agyCliLaunch, qualifiedRuntime, installQualifiedRuntime, resolveQualifiedRuntime } from "../src/acp/setup.js";
+import { AGY_CLAUDE_SETTINGS, agyClaudeToolSchemaDir, agyCliLaunch, ensureAgyClaudeProfile, qualifiedRuntime, installQualifiedRuntime, resolveQualifiedRuntime } from "../src/acp/setup.js";
 
 describe("qualified subscription runtime", () => {
  it("selects the verified Google release independently of upstream rolling manifests", () => {
@@ -31,6 +31,36 @@ describe("agy CLI launch", () => {
  });
  it("fails closed on other platforms", () => {
   expect(() => agyCliLaunch("linux-x86_64")).toThrow("not supported");
+ });
+});
+
+describe("agy Claude profile", () => {
+ it("denies built-in tools, asks before reads and allows only Pi tools", () => {
+  expect(AGY_CLAUDE_SETTINGS).toEqual({ permissions: {
+   allow: ["mcp(pi-bridge/*)"], ask: ["read_file(*)"],
+   deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"],
+  } });
+ });
+ it("writes, repairs and keeps the exact settings file", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "agy-claude-profile-")), "profile");
+  try {
+   const file = path.join(dir, "settings.json");
+   ensureAgyClaudeProfile(dir);
+   expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(AGY_CLAUDE_SETTINGS);
+   expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+   const first = fs.statSync(file).ino;
+   ensureAgyClaudeProfile(dir);
+   expect(fs.statSync(file).ino).toBe(first);
+   fs.writeFileSync(file, "{}");
+   ensureAgyClaudeProfile(dir);
+   expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(AGY_CLAUDE_SETTINGS);
+   fs.rmSync(file); fs.mkdirSync(file);
+   expect(() => ensureAgyClaudeProfile(dir)).toThrow("not a regular file");
+   expect(agyClaudeToolSchemaDir(dir)).toBe(path.join(dir, "mcp", "pi-bridge"));
+  } finally { fs.rmSync(path.dirname(dir), { recursive: true, force: true }); }
  });
 });
 

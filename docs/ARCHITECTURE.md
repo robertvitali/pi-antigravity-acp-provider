@@ -334,3 +334,24 @@ Call it on Pi `session_shutdown`, extension unload/reload if exposed, process fa
 - Every pending promise settles on abort/exit/dispose.
 - Model id is set before prompt and never silently stale.
 - Binding watermark advances only after a known terminal outcome.
+
+## Claude through the agy CLI
+
+Gemini runs on Google's standalone ACP server, where `_meta.agy.enabledTools: []` switches off
+every built-in tool. That server lists no Claude models, and the `agy` CLI (`agy acp`), which
+does, ignores `enabledTools`. Claude therefore uses a separate route:
+
+- `agyClaudeConnection` launches `agy acp --app-data-dir antigravity-pi-claude`, a profile of
+  Pi's own under `~/.gemini/`, so the user's interactive `agy` settings and history are untouched.
+- `ensureAgyClaudeProfile` writes that profile's `settings.json` before every launch: allow
+  `mcp(pi-bridge/*)`; ask on `read_file(*)`; deny `command`, `write_file`, `read_url`,
+  `execute_url` and `download_url`.
+- The CLI writes each bridged tool's descriptor to `<profile>/mcp/pi-bridge/<tool>.json` and
+  Claude reads it before calling the tool. With `toolSchemaDir` set, the runtime's permission
+  handler allows exactly those reads (`permitsSchemaRead`) and cancels every other request.
+- The CLI updates itself, so the connection requires `AGY_CLAUDE_QUALIFIED_VERSION` at the
+  handshake and fails with code `version` otherwise. After an update, rerun
+  `test/live-agy-claude.test.ts` (set `PI_AGY_CLAUDE_LIVE` to a result file path; it spends
+  Claude quota) and then raise the constant.
+
+Models: `claude-opus-5-5` and `claude-sonnet-5-5`, each at low, medium and high.

@@ -9,7 +9,7 @@ import { Open, type File as ZipFile } from "unzipper";
 
 import { loadConfig, type RuntimeUpdateMode } from "../config.js";
 import { resolveAntigravityAcpLaunch, type AntigravityLaunch } from "./antigravity.js";
-import { AntigravityAcpConnection } from "./connection.js";
+import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./connection.js";
 import { AntigravityAcpError } from "./errors.js";
 import {
 	compareRuntimeVersions,
@@ -123,14 +123,67 @@ const AGY_CLI_LAUNCH: Readonly<{ command: string; args: readonly string[]; agent
 });
 
 /** Launch shape of the self-updating Homebrew `agy` CLI in ACP mode, spawned
- * directly (never through the history supervisor). It deliberately carries no
- * version: no CLI version is qualified yet, so nothing here enables a route.
+ * directly (never through the history supervisor). It carries no version;
+ * agyClaudeConnection pairs it with the qualified one.
  * A caller must pair it with AntigravityAcpConnection's expectedIdentity,
  * taking the name from agentName and copying args. The fixed path is the
  * standard Homebrew location on the only platform considered. */
 export function agyCliLaunch(key = platformKey()): typeof AGY_CLI_LAUNCH {
 	if (key !== "darwin-aarch64") throw new Error(`Antigravity CLI platform not supported: ${key}`);
 	return AGY_CLI_LAUNCH;
+}
+
+/** The agy CLI version the Claude route was last tested on. The CLI updates
+ * itself; any other reported version refuses the route until it is re-tested
+ * and this constant is changed by commit. */
+export const AGY_CLAUDE_QUALIFIED_VERSION = "1.5.32";
+/** Pi's own agy profile, under ~/.gemini, apart from the interactive one. */
+export const AGY_CLAUDE_PROFILE = "antigravity-pi-claude";
+/** agy enforces these itself. The CLI cannot hide its built-in tools, so they
+ * are denied by rule; file reads ask, and the runtime allows only reads of
+ * the Pi tool descriptions agy stores in the profile. Pi tools need no ask. */
+export const AGY_CLAUDE_SETTINGS = Object.freeze({
+	permissions: Object.freeze({
+		allow: Object.freeze(["mcp(pi-bridge/*)"]),
+		ask: Object.freeze(["read_file(*)"]),
+		deny: Object.freeze(["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]),
+	}),
+});
+
+export function agyClaudeProfileDir(): string {
+	return path.join(os.homedir(), ".gemini", AGY_CLAUDE_PROFILE);
+}
+
+/** Where agy stores one description file per Pi tool for this profile. */
+export function agyClaudeToolSchemaDir(profileDir = agyClaudeProfileDir()): string {
+	return path.join(profileDir, "mcp", "pi-bridge");
+}
+
+/** Make the profile's settings.json exactly AGY_CLAUDE_SETTINGS. Called before
+ * every launch, so a changed or missing file never reaches a session. */
+export function ensureAgyClaudeProfile(profileDir = agyClaudeProfileDir()): void {
+	const file = path.join(profileDir, "settings.json");
+	const wanted = `${JSON.stringify(AGY_CLAUDE_SETTINGS, null, 2)}\n`;
+	fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (stat && !stat.isFile()) throw new Error("Antigravity Claude profile settings are not a regular file");
+	if (stat && fs.readFileSync(file, "utf8") === wanted) return;
+	const temporary = `${file}.${process.pid}.tmp`;
+	fs.writeFileSync(temporary, wanted, { mode: 0o600, flag: "w" });
+	fs.renameSync(temporary, file);
+}
+
+/** The only way to open a Claude session: the agy CLI on Pi's own profile,
+ * with the rules in place and the tested version required at the handshake. */
+export function agyClaudeConnection(options: AntigravityConnectionOptions): AntigravityAcpConnection {
+	const launch = agyCliLaunch();
+	ensureAgyClaudeProfile();
+	return new AntigravityAcpConnection({
+		...options,
+		command: launch.command,
+		args: [...launch.args, "--app-data-dir", AGY_CLAUDE_PROFILE],
+		expectedIdentity: { name: launch.agentName, version: AGY_CLAUDE_QUALIFIED_VERSION },
+	});
 }
 
 export function installQualifiedRuntime(onProgress?: (message: string) => void) {

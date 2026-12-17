@@ -11,6 +11,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallSessions } from "./call-sessions.js";
 import { timingSafeEqual } from "node:crypto";
+import path from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { types } from "node:util";
 import { Value } from "typebox/value";
@@ -93,6 +94,19 @@ export class PiMcpBridge {
 		if (metadata.is_mcp_tool_call !== true || !metadata.mcp || typeof metadata.mcp !== "object") return false;
 		const mcp = metadata.mcp as Record<string, unknown>;
 		return mcp.server === "pi-bridge" && this.tools.some((tool) => tool.mcpName === mcp.tool);
+	}
+
+	/** Whether a permission request is a read of exactly one registered tool's
+	 * description file directly inside `directory`. The agy CLI stores those
+	 * files itself and the model reads one before calling a Pi tool. */
+	permitsSchemaRead(toolCall: { kind?: unknown; rawInput?: unknown }, directory: string): boolean {
+		const input = toolCall.rawInput;
+		if (toolCall.kind !== "read" || !input || typeof input !== "object" || Array.isArray(input)) return false;
+		const keys = Object.keys(input);
+		const file = (input as Record<string, unknown>).Path;
+		if (keys.length !== 1 || typeof file !== "string" || !path.isAbsolute(file) || path.normalize(file) !== file) return false;
+		return path.isAbsolute(directory) && path.dirname(file) === path.normalize(directory) &&
+			this.tools.some((tool) => `${tool.mcpName}.json` === path.basename(file));
 	}
 
 	get empty(): boolean {
