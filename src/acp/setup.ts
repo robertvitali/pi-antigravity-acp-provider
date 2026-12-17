@@ -139,14 +139,16 @@ export function agyCliLaunch(key = platformKey()): typeof AGY_CLI_LAUNCH {
 export const AGY_CLAUDE_QUALIFIED_VERSION = "1.5.32";
 /** Pi's own agy profile, under ~/.gemini, apart from the interactive one. */
 export const AGY_CLAUDE_PROFILE = "antigravity-pi-claude";
-/** agy enforces these itself. The CLI cannot hide its built-in tools, so they
- * are denied by rule; file reads ask, and the runtime allows only reads of
- * the Pi tool descriptions agy stores in the profile. Pi tools need no ask. */
+/** agy enforces these itself. The CLI cannot hide its built-in tools, so every
+ * one is denied by rule, file reads included. Nothing is set to ask: agy ends
+ * the whole turn when an ask is refused, while a denied call just fails and the
+ * model goes on. Pi tools need no ask. The runtime tells the model so
+ * (PiMcpBridge.cliToolGuide). */
 export const AGY_CLAUDE_SETTINGS = Object.freeze({
 	permissions: Object.freeze({
 		allow: Object.freeze(["mcp(pi-bridge/*)"]),
-		ask: Object.freeze(["read_file(*)"]),
-		deny: Object.freeze(["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]),
+		ask: Object.freeze([]),
+		deny: Object.freeze(["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]),
 	}),
 });
 

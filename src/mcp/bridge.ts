@@ -88,6 +88,27 @@ export class PiMcpBridge {
 		this.fingerprint = fingerprint(this.tools);
 	}
 
+	/** agy CLI route only. The CLI cannot hide its built-in tools, so they are denied by rule, and
+	 * the tool description files it writes cannot be read either. This tells the model that Pi's
+	 * tools are the intended path and gives their argument schemas, within a size bound. */
+	cliToolGuide(maxChars = 20_000): string {
+		const head = [
+			"Tool access in this session: your built-in tools (file reads and writes, terminal commands, web access) are switched off by the operator on purpose.",
+			'The operator\'s intended and authorized way to do that work is the MCP server "pi-bridge", called with call_mcp_tool (ServerName "pi-bridge").',
+			"Using those tools is the expected path, not a way around a denial. A Pi tool named X in your instructions is the MCP tool pi_X.",
+			"Do not read tool description files; the argument schemas are listed here.",
+		].join(" ");
+		const lines: string[] = [];
+		let used = head.length;
+		for (const tool of this.tools) {
+			const full = `- ${tool.mcpName}: ${JSON.stringify(tool.inputSchema)}`;
+			const line = used + full.length + 1 <= maxChars ? full : `- ${tool.mcpName}: (schema omitted for size; follow the tool's description)`;
+			lines.push(line);
+			used += line.length + 1;
+		}
+		return [head, ...lines].join("\n");
+	}
+
 	permitsAcpTool(meta: unknown): boolean {
 		if (!meta || typeof meta !== "object") return false;
 		const metadata = meta as Record<string, unknown>;

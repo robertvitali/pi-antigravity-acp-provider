@@ -344,11 +344,17 @@ does, ignores `enabledTools`. Claude therefore uses a separate route:
 - `agyClaudeConnection` launches `agy acp --app-data-dir antigravity-pi-claude`, a profile of
   Pi's own under `~/.gemini/`, so the user's interactive `agy` settings and history are untouched.
 - `ensureAgyClaudeProfile` writes that profile's `settings.json` before every launch: allow
-  `mcp(pi-bridge/*)`; ask on `read_file(*)`; deny `command`, `write_file`, `read_url`,
-  `execute_url` and `download_url`.
-- The CLI writes each bridged tool's descriptor to `<profile>/mcp/pi-bridge/<tool>.json` and
-  Claude reads it before calling the tool. With `toolSchemaDir` set, the runtime's permission
-  handler allows exactly those reads (`permitsSchemaRead`) and cancels every other request.
+  `mcp(pi-bridge/*)`; deny `command`, `read_file`, `write_file`, `read_url`, `execute_url` and
+  `download_url`; ask for nothing. agy ends the whole turn when an ask is refused (whether the
+  client answers `reject_once` or `cancelled`), while a denied call only fails and the model
+  continues.
+- Left alone, Claude reaches for the built-in file read first and then treats the deny rule as
+  a boundary it must not work around. With `toolSchemaDir` set, the runtime therefore prepends
+  `PiMcpBridge.cliToolGuide()` to the first prompt of each session: built-in tools are off on
+  purpose, the `pi-bridge` tools are the intended path, and each tool's argument schema is
+  listed, since the description files under `<profile>/mcp/pi-bridge/` cannot be read.
+- Every permission request other than a Pi tool call is cancelled. `permitsSchemaRead` stays as
+  a narrow allowance for description-file reads should a future rule set ask again.
 - The CLI updates itself, so the connection requires `AGY_CLAUDE_QUALIFIED_VERSION` at the
   handshake and fails with code `version` otherwise. After an update, rerun
   `test/live-agy-claude.test.ts` (set `PI_AGY_CLAUDE_LIVE` to a result file path; it spends

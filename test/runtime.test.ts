@@ -413,6 +413,20 @@ describe("AntigravityRuntime", () => {
 	});
 
 	const schemaDir = "/profile/mcp/pi-bridge";
+	it.each([[schemaDir, true], [undefined, false]])("prepends the tool guide only on the agy CLI route (dir %s)", async (directory, expected) => {
+		const runtime = new AntigravityRuntime(
+			(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent, "report-guide"] }),
+			"default", undefined, directory === undefined ? {} : { toolSchemaDir: directory },
+		);
+		try {
+			const writer = runtime.stream(model, {
+				tools: [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }],
+				messages: [{ role: "user", content: "hello", timestamp: 1 }],
+			}, { sessionId: "guide-session", apiKey: MANAGED_AUTH_MARKER });
+			for await (const _event of writer.stream) { /* drain */ }
+			expect(writer.message.content).toEqual([{ type: "text", text: `Guide: ${expected}` }]);
+		} finally { await runtime.close(); }
+	});
 	it.each([
 		["schema-read", `${schemaDir}/pi_echo.json`, schemaDir, "Decision: selected:allow-once"],
 		["schema-read", `${schemaDir}/pi_other.json`, schemaDir, "Decision: cancelled"],

@@ -35,10 +35,10 @@ describe("agy CLI launch", () => {
 });
 
 describe("agy Claude profile", () => {
- it("denies built-in tools, asks before reads and allows only Pi tools", () => {
+ it("denies every built-in tool, asks for nothing and allows only Pi tools", () => {
   expect(AGY_CLAUDE_SETTINGS).toEqual({ permissions: {
-   allow: ["mcp(pi-bridge/*)"], ask: ["read_file(*)"],
-   deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"],
+   allow: ["mcp(pi-bridge/*)"], ask: [],
+   deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"],
   } });
  });
  it("writes, repairs and keeps the exact settings file", async () => {

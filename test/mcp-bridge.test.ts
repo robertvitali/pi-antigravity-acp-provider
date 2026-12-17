@@ -22,6 +22,16 @@ describe("PiMcpBridge", () => {
 			expect(bridge.permitsAcpTool(meta)).toBe(false);
 		}
 	});
+	it("writes a bounded tool guide for the agy CLI route", () => {
+		const bridge = new PiMcpBridge({ tools, onCall: async () => ({ content: [] }) });
+		const guide = bridge.cliToolGuide();
+		expect(guide.startsWith("Tool access in this session:")).toBe(true);
+		expect(guide).toContain('ServerName "pi-bridge"');
+		expect(guide).toContain("- pi_echo: {");
+		const small = bridge.cliToolGuide(10);
+		expect(small).toContain("- pi_echo: (schema omitted for size");
+		expect(small).not.toContain("- pi_echo: {");
+	});
 	it("authenticates, lists namespaced tools, and revalidates arguments", async () => {
 		const onCall = vi.fn(async ({ arguments: args }) => ({
 			content: [{ type: "text" as const, text: String(args.text) }],

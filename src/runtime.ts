@@ -500,6 +500,9 @@ export class AntigravityRuntime {
 				buildPromptParts(context, fresh, unseenStart),
 				binding.initialize,
 			);
+			if (fresh && this.toolSchemaDir !== undefined && binding.bridge) {
+				parts.prompt.unshift({ type: "text", text: binding.bridge.cliToolGuide() });
+			}
 			if (options.signal?.aborted) throw abortError();
 			options.ownedAssertLive?.();
 			const started: ActivePrompt = {

@@ -182,9 +182,16 @@ for await (const line of rl) {
 		mode = params.modeId;
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
-		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		// The agy CLI route prepends a tool guide; scenarios key on the request text only.
+		const text = params.prompt.filter((block) => block.type === "text" && !block.text.startsWith("Tool access in this session:")).map((block) => block.text).join("\n");
 		// A prompt carrying the late tool result is a continuation, even when a fresh
 		// session re-sends the original request text.
+		if (scenario === "report-guide") {
+			const guided = params.prompt[0]?.type === "text" && params.prompt[0].text.startsWith("Tool access in this session:") && params.prompt[0].text.includes("- pi_echo: {");
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Guide: ${guided}` } } } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			continue;
+		}
 		const lateResult = params.prompt.some((block) => block.type === "resource" && block.resource?.text?.includes("late-result"));
 		if (text.includes("bridge") && mcpServer && !lateResult) {
 			bridgePromptId = id;
