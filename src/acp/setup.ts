@@ -137,7 +137,7 @@ export function agyCliLaunch(key = platformKey()): typeof AGY_CLI_LAUNCH {
  * itself; any other reported version keeps working and raises a warning
  * (agyClaudeVersionNotice) until the route is re-tested and this constant is
  * changed by commit. */
-export const AGY_CLAUDE_QUALIFIED_VERSION = "1.5.32";
+export const AGY_CLAUDE_QUALIFIED_VERSION = "1.6.0";
 let agyClaudeDrift: string | undefined;
 /** Undefined while the running agy CLI is the tested version (or has not been
  * started yet). Otherwise a warning that says what differs and how to re-test.
