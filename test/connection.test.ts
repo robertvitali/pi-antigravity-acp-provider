@@ -324,6 +324,48 @@ describe("AntigravityAcpConnection", () => {
 			}
 		});
 
+		it("warns once and carries on when only the version differs and a drift listener is set", async () => {
+			const seen: string[] = [];
+			const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-identity-"));
+			const record = path.join(directory, "requests.log");
+			const drifting = new AntigravityAcpConnection({
+				cwd: path.dirname(fakeAgent), command: process.execPath, args: [fakeAgent, "identity-cli"],
+				env: { ...process.env, FAKE_AGENT_RECORD: record },
+				expectedIdentity: { ...cli, version: "9.8.8" },
+				onVersionDrift: (version) => { seen.push(version); throw new Error("listener failure must not block"); },
+			});
+			try {
+				await drifting.initialize();
+				await drifting.initialize();
+				const session = await drifting.newSession(process.cwd());
+				expect(session.sessionId).toBeTruthy();
+				expect(drifting.process.alive).toBe(true);
+				expect(seen).toEqual(["9.8.7"]);
+			} finally {
+				await drifting.close();
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
+		});
+
+		it.each([
+			["a different agent name", "identity-cli", { ...cli, name: "fake acp server" }],
+			["a missing agentInfo", "identity-missing", cli],
+			["an agentInfo without a version", "identity-no-version", cli],
+		])("still refuses %s when a drift listener is set", async (_label, scenario, expected) => {
+			const seen: string[] = [];
+			const connection = new AntigravityAcpConnection({
+				cwd: path.dirname(fakeAgent), command: process.execPath, args: [fakeAgent, scenario],
+				expectedIdentity: expected, onVersionDrift: (version) => seen.push(version),
+			});
+			try {
+				await expect(connection.initialize()).rejects.toMatchObject({ code: "version" });
+				expect(connection.process.alive).toBe(false);
+				expect(seen).toEqual([]);
+			} finally {
+				await connection.close();
+			}
+		});
+
 		it("validates and enforces an inherited expected identity", async () => {
 			const inherit = (expectedIdentity: unknown) => Object.assign(Object.create({ expectedIdentity }), base());
 			expect(() => new AntigravityAcpConnection(inherit({ name: cli.name }))).toThrow("non-empty name and version");

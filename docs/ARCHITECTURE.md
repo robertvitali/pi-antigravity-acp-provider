@@ -355,9 +355,11 @@ does, ignores `enabledTools`. Claude therefore uses a separate route:
   listed, since the description files under `<profile>/mcp/pi-bridge/` cannot be read.
 - Every permission request other than a Pi tool call is cancelled. `permitsSchemaRead` stays as
   a narrow allowance for description-file reads should a future rule set ask again.
-- The CLI updates itself, so the connection requires `AGY_CLAUDE_QUALIFIED_VERSION` at the
-  handshake and fails with code `version` otherwise. After an update, rerun
-  `test/live-agy-claude.test.ts` (set `PI_AGY_CLAUDE_LIVE` to a result file path; it spends
-  Claude quota) and then raise the constant.
+- The CLI updates itself often, so a version change warns and never blocks. The connection
+  compares the handshake with `AGY_CLAUDE_QUALIFIED_VERSION`. The expected program name with a
+  different version keeps working and sets `agyClaudeVersionNotice()`, a warning that names both
+  versions and the re-test steps; the host shows it. A wrong or missing program name still
+  fails with code `version`. To clear the warning, rerun `test/live-agy-claude.test.ts` (set
+  `PI_AGY_CLAUDE_LIVE` to a result file path; it spends Claude quota) and raise the constant.
 
 Models: `claude-opus-5-5` and `claude-sonnet-5-5`, each at low, medium and high.

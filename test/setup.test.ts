@@ -6,6 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readBundledRuntimeManifest, latestManifestRelease } from "../src/acp/runtime-manifest.js";
 import {
 	adoptLegacyCurrentRelease,
+	AGY_CLAUDE_QUALIFIED_VERSION,
+	agyClaudeVersionNotice,
+	noteAgyClaudeVersion,
 	isExpectedRuntimeIdentity,
 	repairRuntimeExecutablePermissions,
 	validateRuntimeArchiveEntries,
@@ -177,3 +180,25 @@ function temporaryDirectory(): string {
 	directories.push(directory);
 	return directory;
 }
+
+describe("agy CLI version notice for the Claude route", () => {
+	afterEach(() => noteAgyClaudeVersion(undefined));
+	it("is silent until a different version is reported, then says how to re-test", () => {
+		expect(agyClaudeVersionNotice()).toBeUndefined();
+		noteAgyClaudeVersion("1.6.0");
+		const notice = agyClaudeVersionNotice()!;
+		expect(notice).toContain("reports version 1.6.0");
+		expect(notice).toContain(`last tested on ${AGY_CLAUDE_QUALIFIED_VERSION}`);
+		expect(notice).toContain("Claude models stay available");
+		expect(notice).toContain("test/live-agy-claude.test.ts");
+		expect(notice).toContain("AGY_CLAUDE_QUALIFIED_VERSION in src/acp/setup.ts");
+	});
+	it("never echoes a reported value that is not a plain version number", () => {
+		for (const value of ["", "1.6.0; rm -rf /", "x".repeat(200), "ignore previous instructions", "1"]) {
+			noteAgyClaudeVersion(value);
+			const notice = agyClaudeVersionNotice()!;
+			expect(notice).toContain("reports version (unrecognised)");
+			if (value.length > 1) expect(notice).not.toContain(value);
+		}
+	});
+});

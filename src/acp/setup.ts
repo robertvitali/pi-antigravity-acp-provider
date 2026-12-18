@@ -134,9 +134,25 @@ export function agyCliLaunch(key = platformKey()): typeof AGY_CLI_LAUNCH {
 }
 
 /** The agy CLI version the Claude route was last tested on. The CLI updates
- * itself; any other reported version refuses the route until it is re-tested
- * and this constant is changed by commit. */
+ * itself; any other reported version keeps working and raises a warning
+ * (agyClaudeVersionNotice) until the route is re-tested and this constant is
+ * changed by commit. */
 export const AGY_CLAUDE_QUALIFIED_VERSION = "1.5.32";
+let agyClaudeDrift: string | undefined;
+/** Undefined while the running agy CLI is the tested version (or has not been
+ * started yet). Otherwise a warning that says what differs and how to re-test.
+ * The reported version is shown only when it looks like a version number. */
+export function agyClaudeVersionNotice(): string | undefined {
+	if (agyClaudeDrift === undefined) return undefined;
+	return `Warning: the agy CLI reports version ${agyClaudeDrift}, but the Claude route through Antigravity was last tested on ${AGY_CLAUDE_QUALIFIED_VERSION}. `
+		+ "agy updates itself. Claude models stay available but are untested on this version; if they misbehave, this is the first thing to check. "
+		+ "To re-test: in the pi-antigravity-acp-provider repository run `PI_AGY_CLAUDE_LIVE=<result file> npx vitest run test/live-agy-claude.test.ts` (spends Claude quota), "
+		+ "then raise AGY_CLAUDE_QUALIFIED_VERSION in src/acp/setup.ts and move the provider commit pin in the pi repository.";
+}
+/** Test hook and the connection's drift listener. */
+export function noteAgyClaudeVersion(reported: string | undefined): void {
+	agyClaudeDrift = reported === undefined ? undefined : /^[0-9]+(?:\.[0-9]+){1,3}(?:-[a-z0-9.]{1,20})?$/.test(reported) ? reported : "(unrecognised)";
+}
 /** Pi's own agy profile, under ~/.gemini, apart from the interactive one. */
 export const AGY_CLAUDE_PROFILE = "antigravity-pi-claude";
 /** agy enforces these itself. The CLI cannot hide its built-in tools, so every
@@ -185,6 +201,7 @@ export function agyClaudeConnection(options: AntigravityConnectionOptions): Anti
 		command: launch.command,
 		args: [...launch.args, "--app-data-dir", AGY_CLAUDE_PROFILE],
 		expectedIdentity: { name: launch.agentName, version: AGY_CLAUDE_QUALIFIED_VERSION },
+		onVersionDrift: noteAgyClaudeVersion,
 	});
 }
 

@@ -43,6 +43,11 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	 * "no check". A drift detector for self-updating runtimes, not an integrity
 	 * control. */
 	expectedIdentity?: AntigravityExpectedIdentity;
+	/** With expectedIdentity: when the agent reports the expected name but a
+	 * different version string, call this once with the reported version and
+	 * carry on instead of failing. The value is untrusted; the receiver must
+	 * sanitise it. A wrong name, or a missing name or version, still fails. */
+	onVersionDrift?: (reportedVersion: string) => void;
 }
 
 export interface AntigravityExpectedIdentity {
@@ -60,6 +65,8 @@ export class AntigravityAcpConnection {
 	private handlers: AntigravityConnectionHandlers;
 	private closePromise?: Promise<void>;
 	private readonly expectedIdentity?: AntigravityExpectedIdentity;
+	private readonly onVersionDrift?: (reportedVersion: string) => void;
+	private driftReported = false;
 
 	constructor(options: AntigravityConnectionOptions) {
 		// Validate before spawning: an absent or empty expected value must never
@@ -76,6 +83,7 @@ export class AntigravityAcpConnection {
 			}
 			this.expectedIdentity = Object.freeze({ name, version });
 		}
+		if (typeof options.onVersionDrift === "function") this.onVersionDrift = options.onVersionDrift;
 		this.handlers = options.handlers ?? {};
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
 		this.process = new AntigravityProcess(options);
@@ -154,6 +162,16 @@ export class AntigravityAcpConnection {
 			);
 		}
 		const expected = this.expectedIdentity;
+		const reported = response.agentInfo?.version;
+		if (expected && this.onVersionDrift && response.agentInfo?.name === expected.name
+				&& typeof reported === "string" && reported.length > 0 && reported !== expected.version) {
+			// Warn, do not block: a self-updating agent changes version often.
+			if (!this.driftReported) {
+				this.driftReported = true;
+				try { this.onVersionDrift(reported); } catch { /* a failing listener never blocks the session */ }
+			}
+			return response;
+		}
 		if (expected && (response.agentInfo?.name !== expected.name || response.agentInfo?.version !== expected.version)) {
 			await this.close();
 			// Fixed message: the reported value is untrusted and is not echoed.
