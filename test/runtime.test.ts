@@ -959,4 +959,83 @@ describe("AntigravityRuntime", () => {
 			await runtime.close();
 		}
 	});
+
+	describe("prompt budgets", () => {
+		const reportBytes = (usage?: Record<string, unknown>) => (options: ConstructorParameters<typeof AntigravityAcpConnection>[0]) =>
+			new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent, "report-bytes", ...(usage ? [JSON.stringify(usage)] : [])] });
+		const sent = (writer: { message: { content: Array<{ type: string; text?: string }> } }) =>
+			Number(/Bytes: (\d+)/u.exec(writer.message.content.map((block) => block.text ?? "").join(""))?.[1]);
+		const run = async (runtime: AntigravityRuntime, context: Context, sessionId: string) => {
+			const writer = runtime.stream(model, context, { sessionId, apiKey: MANAGED_AUTH_MARKER });
+			for await (const _event of writer.stream) { /* drain */ }
+			return writer;
+		};
+
+		it("sends instructions above the former 32,000-character cap and fails oversized ones without resetting the session", async () => {
+			const runtime = new AntigravityRuntime(reportBytes());
+			try {
+				const big = await run(runtime, { systemPrompt: "s".repeat(40_000), messages: [{ role: "user", content: "hi", timestamp: 1 }] }, "budget-big");
+				expect(big.message.errorMessage).toBeUndefined();
+				expect(sent(big)).toBe(Buffer.byteLength("# Pi session instructions\n\n", "utf8") + 40_000 + 2);
+				const generation = (await runtime.snapshot()).processes[0]?.generation;
+				const rejected = await run(runtime, { systemPrompt: "s".repeat(200_000), messages: [{ role: "user", content: "hi", timestamp: 1 }] }, "budget-over");
+				expect(rejected.message.errorMessage).toBe("Pi session instructions exceed the Antigravity ACP context budget");
+				expect(rejected.message.errorMessage).not.toContain("sss");
+				expect((await runtime.snapshot()).processes.find((process) => process.generation === generation)?.alive).toBe(true);
+			} finally { await runtime.close(); }
+		});
+
+		it("gives every warm request a fresh transport allowance while resident usage only reduces the window", async () => {
+			const runtime = new AntigravityRuntime(reportBytes({ size: 1_000_000, used: 900_000 }));
+			try {
+				const first = await run(runtime, { messages: [{ role: "user", content: "a".repeat(100), timestamp: 1 }] }, "budget-warm");
+				expect(sent(first)).toBe(100);
+				const generation = (await runtime.snapshot()).processes[0]?.generation;
+				const messages: Context["messages"] = [{ role: "user", content: "a".repeat(100), timestamp: 1 }, first.message];
+				// Window 1,000,000 - 8,192 max output - 32,768 overhead - 900,000 resident leaves about 59,000
+				// tokens (~118,000 bytes at the conservative rate), so 150,000 bytes fits the transport but not the window.
+				const tooBig = await run(runtime, { messages: [...messages, { role: "user", content: "b".repeat(150_000), timestamp: 2 }] }, "budget-warm");
+				expect(tooBig.message.errorMessage).toMatch(/budget/u);
+				expect(tooBig.message.errorMessage).not.toContain("bbb");
+				const next = await run(runtime, { messages: [...messages, { role: "user", content: "c".repeat(2_000), timestamp: 3 }] }, "budget-warm");
+				expect(next.message.errorMessage).toBeUndefined();
+				expect(sent(next)).toBe(2_000);
+				expect((await runtime.snapshot()).processes[0]?.generation).toBe(generation);
+			} finally { await runtime.close(); }
+		});
+
+		it("lets several requests each use their own 176,000-byte allowance", async () => {
+			const runtime = new AntigravityRuntime(reportBytes({ size: 1_000_000, used: 1_000 }));
+			try {
+				let messages: Context["messages"] = [];
+				for (let turn = 0; turn < 3; turn += 1) {
+					messages = [...messages, { role: "user", content: `${turn}`.repeat(170_000), timestamp: turn }];
+					const writer = await run(runtime, { messages }, "budget-turns");
+					expect(writer.message.errorMessage).toBeUndefined();
+					expect(sent(writer)).toBe(170_000);
+					messages = [...messages, writer.message];
+				}
+			} finally { await runtime.close(); }
+		});
+
+		it("counts the Claude tool guide against the same request", async () => {
+			const runtime = new AntigravityRuntime(reportBytes(), "default", undefined, { toolSchemaDir: "/profile/mcp/pi-bridge" });
+			try {
+				const writer = runtime.stream(model, {
+					systemPrompt: "rules",
+					tools: [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }],
+					messages: [
+						{ role: "user", content: "old", timestamp: 1 },
+						{ role: "assistant", content: [{ type: "text", text: "h".repeat(300_000) }], api: "antigravity-acp", provider: "antigravity-acp", model: "auto", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 2 },
+						{ role: "user", content: "new", timestamp: 3 },
+					],
+				}, { sessionId: "budget-guide", apiKey: MANAGED_AUTH_MARKER });
+				for await (const _event of writer.stream) { /* drain */ }
+				expect(writer.message.errorMessage).toBeUndefined();
+				// History fills what the guide and instructions leave, so the whole request lands just under the budget.
+				expect(sent(writer)).toBeLessThanOrEqual(176_000);
+				expect(sent(writer)).toBeGreaterThan(170_000);
+			} finally { await runtime.close(); }
+		});
+	});
 });

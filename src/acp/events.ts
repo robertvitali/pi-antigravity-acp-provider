@@ -7,6 +7,26 @@ export type AcpActivity =
 	| { type: "plan"; text: string }
 	| { type: "unknown"; updateType: string };
 
+/** Context usage reported by the agent: tokens in context (`used`) of the window (`size`). */
+export interface AcpContextUsage {
+	size: number;
+	used: number;
+}
+
+// Far above any real window; a larger report is treated as garbage, not as capacity.
+const MAX_REPORTED_WINDOW_TOKENS = 100_000_000;
+
+/** The validated `usage_update` of a notification, or undefined for anything else or anything implausible. */
+export function contextUsageFromUpdate(notification: SessionNotification): AcpContextUsage | undefined {
+	const update = notification.update as { sessionUpdate?: unknown; size?: unknown; used?: unknown };
+	if (update.sessionUpdate !== "usage_update") return undefined;
+	const { size, used } = update;
+	if (typeof size !== "number" || typeof used !== "number") return undefined;
+	if (!Number.isSafeInteger(size) || !Number.isSafeInteger(used)) return undefined;
+	if (size <= 0 || size > MAX_REPORTED_WINDOW_TOKENS || used < 0 || used > size) return undefined;
+	return { size, used };
+}
+
 export function mapSessionUpdate(notification: SessionNotification): AcpActivity[] {
 	const update = notification.update;
 	switch (update.sessionUpdate) {

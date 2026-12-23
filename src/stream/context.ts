@@ -2,8 +2,10 @@ import type { ContentBlock } from "@agentclientprotocol/sdk";
 import type { Context, Message } from "@earendil-works/pi-ai";
 
 import { AntigravityAcpError } from "../acp/errors.js";
+import { type PromptBudget, availableTextBytes, promptImageCount, promptTextBytes, textBytes as b } from "./budget.js";
 
-const MAX_RECONSTRUCTION_CHARS = 32_000;
+export type { PromptBudget } from "./budget.js";
+
 const SECTION_SEPARATOR = "\n\n---\n\n";
 const ENTRY_SEPARATOR = "\n\n";
 const TRUNCATION_MARKER = "[truncated older context]";
@@ -36,10 +38,18 @@ interface HistoryEntry {
 	toolResult?: boolean;
 }
 
+/**
+ * Builds the prompt for one `session/prompt`. `budget` is optional and defaults to the production
+ * budgets (see budget.ts). The text of the whole request (instructions, history, labels and the
+ * current user text, plus any text the caller reserves) fits the per-request transport budget and the
+ * model-window budget, measured in UTF-8 bytes, or this throws. Mandatory content (instructions, the
+ * current request, the labels of the trailing tool turn) is never truncated; older history is.
+ */
 export function buildPromptParts(
 	context: Context,
 	fresh: boolean,
 	unseenStart?: number,
+	budget: PromptBudget = {},
 ): PromptParts {
 	const latestIndex = findLatestUserIndex(context.messages);
 	if (latestIndex < 0) throw new AntigravityAcpError("invalid_input", "No user message to send to Antigravity ACP");
@@ -48,7 +58,6 @@ export function buildPromptParts(
 		throw new AntigravityAcpError("invalid_input", "Latest Antigravity ACP input is not a user message");
 	}
 
-	const prompt: ContentBlock[] = [];
 	const hasTrailingResults = latestIndex < context.messages.length - 1;
 	if (!fresh && ((hasTrailingResults && unseenStart === undefined) ||
 		(unseenStart !== undefined && (!Number.isSafeInteger(unseenStart) || unseenStart < 0 || unseenStart > context.messages.length)))) {
@@ -56,10 +65,45 @@ export function buildPromptParts(
 	}
 	const historyEnd = hasTrailingResults ? context.messages.length : latestIndex;
 	const pinStart = hasTrailingResults ? trailingTurnStart(context.messages, latestIndex) : historyEnd;
+
+	// A warm tool loop whose session already received the request (the unseen range starts after it)
+	// only needs a continuation: resending the request and its images could restart the task. The
+	// runtime always supplies the boundary; without a valid one the trailing results might never have
+	// been delivered, so fail closed instead of assuming they were.
+	const warmLoop = !fresh && hasTrailingResults;
+	const requestSeen = warmLoop && typeof unseenStart === "number" && unseenStart > latestIndex;
+	// Otherwise the active user request travels as the explicit user turn, never only inside the
+	// untrusted (and possibly truncated) history, even when trailing tool results force a continuation.
+	const tail: ContentBlock[] = [];
+	if (requestSeen) {
+		tail.push({ type: "text", text: WARM_CONTINUATION });
+	} else {
+		if (hasTrailingResults) tail.push({ type: "text", text: CONTINUATION_LABEL });
+		if (typeof latest.content === "string") {
+			if (latest.content.length > 0) tail.push({ type: "text", text: latest.content });
+		} else {
+			for (const block of latest.content) {
+				if (block.type === "text") tail.push({ type: "text", text: block.text });
+				else tail.push({ type: "image", data: block.data, mimeType: block.mimeType });
+			}
+		}
+	}
+
+	// The tail is mandatory: it fits whole (alongside any text the caller reserves) or the request
+	// fails. What remains of the budget is the room for instructions and history.
+	const available = availableTextBytes(budget, promptImageCount(tail));
+	const fixed = promptTextBytes(tail);
+	if (fixed > available) {
+		throw new AntigravityAcpError("invalid_input", "The current Pi user request exceeds the Antigravity ACP context budget");
+	}
+	const room = available - fixed;
+
+	const prompt: ContentBlock[] = [];
 	if (fresh) {
 		const reconstruction = buildReconstruction(
 			context,
 			historyEntries(context.messages, 0, historyEnd, latestIndex, pinStart),
+			room,
 		);
 		if (reconstruction) {
 			prompt.push({
@@ -75,7 +119,7 @@ export function buildPromptParts(
 		const delta = boundedSection(
 			DELTA_HEADING,
 			historyEntries(context.messages, unseenStart, historyEnd, latestIndex, pinStart),
-			MAX_RECONSTRUCTION_CHARS,
+			room,
 		);
 		if (delta) {
 			prompt.push({
@@ -88,50 +132,27 @@ export function buildPromptParts(
 			});
 		}
 	}
-
-	// A warm tool loop whose session already received the request (the unseen range starts after it)
-	// only needs a continuation: resending the request and its images could restart the task. The
-	// runtime always supplies the boundary; without a valid one the trailing results might never have
-	// been delivered, so fail closed instead of assuming they were.
-	const warmLoop = !fresh && hasTrailingResults;
-
-	const requestSeen = warmLoop && typeof unseenStart === "number" && unseenStart > latestIndex;
-	if (requestSeen) {
-		prompt.push({ type: "text", text: WARM_CONTINUATION });
-		return { prompt, messageCount: context.messages.length };
-	}
-	// Otherwise the active user request travels as the explicit user turn, never only inside the
-	// untrusted (and possibly truncated) history, even when trailing tool results force a continuation.
-	if (hasTrailingResults) prompt.push({ type: "text", text: CONTINUATION_LABEL });
-	if (typeof latest.content === "string") {
-		if (latest.content.length > 0) prompt.push({ type: "text", text: latest.content });
-	} else {
-		for (const block of latest.content) {
-			if (block.type === "text") prompt.push({ type: "text", text: block.text });
-			else prompt.push({ type: "image", data: block.data, mimeType: block.mimeType });
-		}
-	}
+	prompt.push(...tail);
 	if (prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
 	return { prompt, messageCount: context.messages.length };
 }
 
-function buildReconstruction(context: Context, history: HistoryEntry[]): string {
+function buildReconstruction(context: Context, history: HistoryEntry[], room: number): string {
 	const systemPrompt = context.systemPrompt?.trim();
 	const instructions = systemPrompt ? `# Pi session instructions\n\n${systemPrompt}` : "";
-	if (instructions.length > MAX_RECONSTRUCTION_CHARS) {
+	if (b(instructions) > room) {
 		throw new AntigravityAcpError(
 			"invalid_input",
 			"Pi session instructions exceed the Antigravity ACP context budget",
 		);
 	}
-	const historyBudget =
-		MAX_RECONSTRUCTION_CHARS - (instructions ? instructions.length + SECTION_SEPARATOR.length : 0);
+	const historyBudget = room - (instructions ? b(instructions) + SECTION_SEPARATOR.length : 0);
 	const sections = [instructions, boundedSection(HISTORY_HEADING, history, historyBudget)];
 	return sections.filter(Boolean).join(SECTION_SEPARATOR);
 }
 
 /**
- * Renders a labelled untrusted section of at most `budget` characters. Pinned entries (the trailing
+ * Renders a labelled untrusted section of at most `budget` UTF-8 bytes. Pinned entries (the trailing
  * tool turn) always keep their labels, so the trailing results stay paired with the calls (name and
  * id) that produced them; their bodies are truncated before older entries are kept. Older entries are
  * dropped oldest first. Throws when even the pinned labels cannot fit, rather than pretending continuity.
@@ -139,14 +160,14 @@ function buildReconstruction(context: Context, history: HistoryEntry[]): string 
 function boundedSection(heading: string, entries: HistoryEntry[], budget: number): string {
 	if (entries.length === 0) return "";
 	const full = [heading];
-	let used = heading.length;
+	let used = b(heading);
 	for (const entry of entries) {
 		const room = budget - used - ENTRY_SEPARATOR.length;
-		if (entry.label.length + (entry.body?.length ?? 0) > room) break;
+		if (b(entry.label) + b(entry.body ?? "") > room) break;
 		const text = renderEntry(entry);
-		if (text.length > room) break;
+		if (b(text) > room) break;
 		full.push(text);
-		used += ENTRY_SEPARATOR.length + text.length;
+		used += ENTRY_SEPARATOR.length + b(text);
 	}
 	if (full.length === entries.length + 1) return full.join(ENTRY_SEPARATOR);
 	const prefix = `${heading}${ENTRY_SEPARATOR}${TRUNCATION_MARKER}`;
@@ -155,7 +176,7 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 	const pinned = entries.slice(pinnedStart);
 	const rendered = pinned.map(minimalEntry);
 	let remaining =
-		budget - prefix.length - rendered.reduce((total, text) => total + text.length + ENTRY_SEPARATOR.length, 0);
+		budget - b(prefix) - rendered.reduce((total, text) => total + b(text) + ENTRY_SEPARATOR.length, 0);
 	if (remaining < 0) {
 		if (pinned.length === 0) {
 			throw new AntigravityAcpError("invalid_input", "Pi history omission marker does not fit in the Antigravity ACP context budget");
@@ -168,10 +189,10 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 
 	const grow = (index: number, allowance: number): number => {
 		const entry = pinned[index]!;
-		const prior = rendered[index]!.length;
+		const prior = b(rendered[index]!);
 		if (entry.body === undefined || allowance <= 0) return 0;
 		rendered[index] = fitEntry(entry, prior + allowance);
-		return rendered[index]!.length - prior;
+		return b(rendered[index]!) - prior;
 	};
 	// Tool-call arguments and assistant text get at most half of the room so a huge call cannot
 	// crowd out its result; tool results then take what is left, newest first.
@@ -191,12 +212,12 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 	for (let index = pinnedStart - 1; index >= 0; index -= 1) {
 		const entry = entries[index]!;
 		const available = remaining - ENTRY_SEPARATOR.length;
-		if (entry.label.length > available) break;
+		if (b(entry.label) > available) break;
 		const fit = fitEntry(entry, available);
-		if (fit.length > available) break;
+		if (b(fit) > available) break;
 		older.push(fit);
-		remaining -= fit.length + ENTRY_SEPARATOR.length;
-		if ((entry.body?.length ?? 0) + entry.label.length > available) break;
+		remaining -= b(fit) + ENTRY_SEPARATOR.length;
+		if (b(entry.body ?? "") + b(entry.label) > available) break;
 	}
 	return [prefix, ...older.reverse(), ...rendered].join(ENTRY_SEPARATOR);
 }
@@ -205,9 +226,9 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 function minimalEntry(entry: HistoryEntry): string {
 	if (entry.body === undefined) return entry.label;
 	const omitted = entry.label + TRUNCATED_LABEL_SUFFIX;
-	if (entry.body.length < TRUNCATED_LABEL_SUFFIX.length) {
+	if (b(entry.body) < TRUNCATED_LABEL_SUFFIX.length) {
 		const whole = renderEntry(entry);
-		if (whole.length <= omitted.length) return whole;
+		if (b(whole) <= b(omitted)) return whole;
 	}
 	return omitted;
 }
@@ -215,17 +236,21 @@ function minimalEntry(entry: HistoryEntry): string {
 function fitEntry(entry: HistoryEntry, budget: number): string {
 	const minimum = minimalEntry(entry);
 	if (entry.body === undefined) return minimum;
-	const room = budget - entry.label.length;
-	if (entry.body.length <= room) {
+	const room = budget - b(entry.label);
+	if (b(entry.body) <= room) {
 		const whole = renderEntry(entry);
-		if (whole.length <= budget) return whole;
+		if (b(whole) <= budget) return whole;
 	}
+	const bytes = Buffer.from(entry.body, "utf8");
 	let best = minimum;
-	let lo = 1, hi = Math.min(room, entry.body.length - 1);
+	let lo = 1, hi = Math.min(room, bytes.length - 1);
 	while (lo <= hi) {
 		const n = lo + Math.floor((hi - lo) / 2);
-		const text = renderEntry(entry, tailCodePoints(entry.body, n));
-		if (text.length <= budget) { best = text; lo = n + 1; }
+		const kept = tailBytes(bytes, n);
+		// Too few bytes to hold even one whole character: a larger tail is needed.
+		if (kept === "") { lo = n + 1; continue; }
+		const text = renderEntry(entry, kept);
+		if (b(text) <= budget) { best = text; lo = n + 1; }
 		else hi = n - 1;
 	}
 	return best;
@@ -240,14 +265,16 @@ function renderEntry(entry: HistoryEntry, body = entry.body): string {
 	return `${label}\n${fence}\n${body}\n${fence}`;
 }
 
-/** The last at most `length` UTF-16 code units of `text`, never starting inside a surrogate pair. */
-function tailCodePoints(text: string, length: number): string {
+/**
+ * The last at most `length` bytes of the UTF-8 `bytes`, decoded and never starting inside a
+ * multi-byte sequence (a surrogate pair is one four-byte sequence, so it stays whole too).
+ */
+function tailBytes(bytes: Buffer, length: number): string {
 	if (length <= 0) return "";
-	let start = text.length - length;
-	if (start <= 0) return text;
-	const unit = text.charCodeAt(start);
-	if (unit >= 0xdc00 && unit <= 0xdfff) start += 1;
-	return text.slice(start);
+	let start = bytes.length - length;
+	if (start <= 0) return bytes.toString("utf8");
+	while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+	return bytes.subarray(start).toString("utf8");
 }
 
 function fenceFor(text: string): string {

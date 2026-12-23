@@ -192,6 +192,19 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
 		}
+		// Reports the UTF-8 bytes of text the request carried (text blocks and embedded resource text) and
+		// optionally a usage_update; argv[3] is the usage_update body as JSON.
+		if (scenario === "report-bytes") {
+			let total = 0;
+			for (const block of params.prompt) {
+				if (block.type === "text") total += Buffer.byteLength(block.text, "utf8");
+				else if (block.type === "resource" && typeof block.resource?.text === "string") total += Buffer.byteLength(block.resource.text, "utf8");
+			}
+			if (process.argv[3]) send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "usage_update", ...JSON.parse(process.argv[3]) } } });
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Bytes: ${total}` } } } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			continue;
+		}
 		const lateResult = params.prompt.some((block) => block.type === "resource" && block.resource?.text?.includes("late-result"));
 		if (text.includes("bridge") && mcpServer && !lateResult) {
 			bridgePromptId = id;

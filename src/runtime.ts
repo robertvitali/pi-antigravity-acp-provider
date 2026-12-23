@@ -26,7 +26,7 @@ import {
 	PERMISSION_TOOL_NAME,
 } from "./constants.js";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants.js";
-import { type AcpActivity, mapSessionUpdate } from "./acp/events.js";
+import { type AcpActivity, type AcpContextUsage, contextUsageFromUpdate, mapSessionUpdate } from "./acp/events.js";
 import { ensureAntigravityAcpReady } from "./acp/setup.js";
 import { HeadlessOAuthRelay, shouldUseHeadlessOAuth } from "./acp/headless-oauth.js";
 import {
@@ -37,6 +37,7 @@ import {
 } from "./mcp/bridge.js";
 import type { PermissionMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
+import { assertPromptFits, messagesTextBytes, promptTextBytes, sessionBudget, textBytes } from "./stream/budget.js";
 import { type PromptParts, buildPromptParts } from "./stream/context.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
@@ -133,6 +134,12 @@ interface Binding {
 	/** A retiring binding cannot serve another turn, even when cleanup failed. */
 	retirement?: Promise<void>;
 	restored: boolean;
+	/** The last validated `usage_update` of the ACP session; resident usage for the window budget. */
+	usage?: AcpContextUsage;
+	/** UTF-8 bytes of text sent to or received from the session since `usage` was last reported. */
+	unreportedBytes: number;
+	/** A restored session reports nothing until its next turn; its seen history is estimated once. */
+	residentEstimated: boolean;
 }
 
 export interface PermissionView {
@@ -496,13 +503,29 @@ export class AntigravityRuntime {
 			) {
 				unseenStart += 1;
 			}
+			// The Claude tool guide is added after the build, so its text is reserved up front and the
+			// finished request is checked as a whole.
+			const guide = fresh && this.toolSchemaDir !== undefined && binding.bridge ? binding.bridge.cliToolGuide() : undefined;
+			if (!binding.residentEstimated) {
+				binding.residentEstimated = true;
+				binding.unreportedBytes += messagesTextBytes(context.messages.slice(0, binding.messageCount));
+			}
+			const budget = sessionBudget({
+				contextWindow: model.contextWindow,
+				maxOutputTokens: model.maxTokens,
+				tools,
+				usage: binding.usage,
+				unreportedBytes: binding.unreportedBytes,
+				reservedTextBytes: guide === undefined ? 0 : textBytes(guide),
+			});
 			const parts = adaptPromptToCapabilities(
-				buildPromptParts(context, fresh, unseenStart),
+				buildPromptParts(context, fresh, unseenStart, budget),
 				binding.initialize,
 			);
-			if (fresh && this.toolSchemaDir !== undefined && binding.bridge) {
-				parts.prompt.unshift({ type: "text", text: binding.bridge.cliToolGuide() });
-			}
+			if (guide !== undefined) parts.prompt.unshift({ type: "text", text: guide });
+			// Enforced on what is finally sent, so nothing added or rewritten above escapes it.
+			assertPromptFits(parts.prompt, { ...budget, reservedTextBytes: 0 });
+			binding.unreportedBytes += promptTextBytes(parts.prompt);
 			if (options.signal?.aborted) throw abortError();
 			options.ownedAssertLive?.();
 			const started: ActivePrompt = {
@@ -843,6 +866,8 @@ export class AntigravityRuntime {
 				toolFingerprint: piToolFingerprint(tools),
 				piSessionId,
 				restored,
+				unreportedBytes: 0,
+				residentEstimated: !restored,
 			};
 			binding = createdBinding;
 			this.persistBinding(createdBinding);
@@ -983,7 +1008,17 @@ export class AntigravityRuntime {
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
 		const prompt = binding?.prompt;
 		if (!binding || !prompt || notification.sessionId !== binding.session.sessionId) return;
+		const usage = contextUsageFromUpdate(notification);
+		if (usage) {
+			binding.usage = usage;
+			binding.unreportedBytes = 0;
+			return;
+		}
 		const activities = mapSessionUpdate(notification);
+		for (const activity of activities) {
+			if (activity.type === "text" || activity.type === "thought") binding.unreportedBytes += textBytes(activity.delta);
+			else if (activity.type !== "unknown") binding.unreportedBytes += textBytes(activity.text);
+		}
 		if (prompt.phase === "attached") {
 			for (const activity of activities) applyActivity(prompt.writer, activity);
 			return;
