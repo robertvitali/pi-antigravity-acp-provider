@@ -1025,9 +1025,10 @@ describe("AntigravityRuntime", () => {
 				expect(first.message.errorMessage).toBeUndefined();
 				const messages: Context["messages"] = [{ role: "user", content: "a".repeat(100), timestamp: 1 }, first.message];
 				// 50,000 - 1,000 max output - 32,768 overhead - 10,000 resident leaves 6,232 tokens (12,464 bytes).
-				// The old model's reported 1,000,000-token window would have allowed 50,000 bytes.
+				// 20,000 bytes is refused only because both hold: the old model's reported 1,000,000-token window
+				// would have allowed it, and so would forgetting the resident usage (16,232 tokens, 32,464 bytes).
 				const small = { ...model, id: "gemini-small", contextWindow: 50_000, maxTokens: 1_000 };
-				const tooBig = await run(runtime, { messages: [...messages, { role: "user", content: "b".repeat(50_000), timestamp: 2 }] }, "budget-switch", small);
+				const tooBig = await run(runtime, { messages: [...messages, { role: "user", content: "b".repeat(20_000), timestamp: 2 }] }, "budget-switch", small);
 				expect(tooBig.message.errorMessage).toMatch(/budget/u);
 				const next = await run(runtime, { messages: [...messages, { role: "user", content: "c".repeat(10_000), timestamp: 3 }] }, "budget-switch", small);
 				expect(next.message.errorMessage).toBeUndefined();
