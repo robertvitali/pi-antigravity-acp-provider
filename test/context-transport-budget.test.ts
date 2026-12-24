@@ -6,6 +6,7 @@ import { AntigravityAcpError } from "../src/acp/errors.js";
 import { contextUsageFromUpdate } from "../src/acp/events.js";
 import {
 	MAX_PROMPT_TEXT_BYTES,
+	assertPromptFits,
 	estimateTokens,
 	promptTextBytes,
 	sessionBudget,
@@ -199,6 +200,23 @@ describe("model-window budget", () => {
 		expect(failure(() => warm(3_393)).code).toBe("invalid_input");
 		const empty = sessionBudget({ ...base, usage: { size: 1_000_000, used: 0 } });
 		expect(() => warm(100_000, empty)).not.toThrow();
+	});
+
+	it("fails a request past an exhausted window whatever its text size, images only included", () => {
+		const imageOnly = [{ role: "user" as const, content: [IMAGE], timestamp: 1 }];
+		// 40,000 - 0 max output - 32,768 overhead - 8,192 for the image = -960 tokens: no room at all.
+		const exhausted = { contextWindowTokens: 40_000, maxOutputTokens: 0 };
+		expect(failure(() => buildPromptParts({ messages: imageOnly }, false, undefined, exhausted)).code).toBe("invalid_input");
+		expect(failure(() => assertPromptFits([IMAGE], exhausted)).code).toBe("invalid_input");
+		// The same holds for text, however short, once the window is past exhausted (30,000 - 32,768 < 0).
+		const belowOverhead = { contextWindowTokens: 30_000, maxOutputTokens: 0 };
+		expect(failure(() => buildPromptParts({ messages: single("u") }, false, undefined, belowOverhead)).code).toBe("invalid_input");
+		expect(failure(() => assertPromptFits([{ type: "text", text: "u" }], belowOverhead)).code).toBe("invalid_input");
+		// Exactly zero room is not an error: an image-only request needs no text, one more byte of text does not fit.
+		const exact = { contextWindowTokens: 40_960, maxOutputTokens: 0 };
+		expect(() => buildPromptParts({ messages: imageOnly }, false, undefined, exact)).not.toThrow();
+		expect(() => assertPromptFits([IMAGE], exact)).not.toThrow();
+		expect(failure(() => assertPromptFits([IMAGE, { type: "text", text: "u" }], exact)).code).toBe("invalid_input");
 	});
 
 	it("gives every request a fresh transport allowance: no cumulative limit over a session", () => {

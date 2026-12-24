@@ -37,7 +37,7 @@ import {
 } from "./mcp/bridge.js";
 import type { PermissionMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
-import { assertPromptFits, messagesTextBytes, promptTextBytes, sessionBudget, textBytes } from "./stream/budget.js";
+import { FALLBACK_BYTES_PER_TOKEN, assertPromptFits, messagesTextBytes, promptTextBytes, sessionBudget, textBytes } from "./stream/budget.js";
 import { type PromptParts, buildPromptParts } from "./stream/context.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
@@ -491,6 +491,12 @@ export class AntigravityRuntime {
 				options.ownedAssertLive?.();
 				await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
 				binding.modelId = acpModelId;
+				// The reported window belonged to the previous model. Keep its resident usage, as
+				// estimated bytes, and use the new model's window until the next valid report.
+				if (binding.usage) {
+					binding.unreportedBytes += binding.usage.used * FALLBACK_BYTES_PER_TOKEN;
+					delete binding.usage;
+				}
 			}
 
 			const fresh = binding.messageCount === 0;
@@ -505,10 +511,15 @@ export class AntigravityRuntime {
 			}
 			// The Claude tool guide is added after the build, so its text is reserved up front and the
 			// finished request is checked as a whole.
-			const guide = fresh && this.toolSchemaDir !== undefined && binding.bridge ? binding.bridge.cliToolGuide() : undefined;
+			const cliGuide = this.toolSchemaDir !== undefined && binding.bridge ? binding.bridge.cliToolGuide() : undefined;
+			const guide = fresh ? cliGuide : undefined;
 			if (!binding.residentEstimated) {
+				// A restored session already holds its messages, the Pi instructions and the tool guide.
 				binding.residentEstimated = true;
-				binding.unreportedBytes += messagesTextBytes(context.messages.slice(0, binding.messageCount));
+				binding.unreportedBytes +=
+					messagesTextBytes(context.messages.slice(0, binding.messageCount)) +
+					textBytes(context.systemPrompt ?? "") +
+					(cliGuide === undefined ? 0 : textBytes(cliGuide));
 			}
 			const budget = sessionBudget({
 				contextWindow: model.contextWindow,
@@ -915,10 +926,16 @@ export class AntigravityRuntime {
 		if (prompt.tools.size >= this.maxPendingPiTools) {
 			return Promise.resolve(toolFailure("Too many Pi tool calls are already waiting in this turn"));
 		}
+		// The arguments came from the agent and the result goes back to it: both are resident text.
+		const resident = binding;
+		resident.unreportedBytes += textBytes(JSON.stringify(invocation.arguments) ?? "");
 		return new Promise<CallToolResult>((resolve) => {
 			const pending: PendingPiTool = {
 				invocation,
-				resolve,
+				resolve: (result) => {
+					resident.unreportedBytes += callToolResultBytes(result);
+					resolve(result);
+				},
 				timer: prompt.phase === "attached" ? this.armToolTimer(prompt, invocation.id) : undefined,
 				settled: false,
 			};
@@ -1244,6 +1261,12 @@ function cancelPiTools(prompt: ActivePrompt, reason: string): void {
 		pending.resolve(toolFailure(reason));
 	}
 	prompt.tools.clear();
+}
+
+function callToolResultBytes(result: CallToolResult): number {
+	let total = 0;
+	for (const block of result.content) if (block.type === "text") total += textBytes(block.text);
+	return total;
 }
 
 function toolFailure(text: string): CallToolResult {

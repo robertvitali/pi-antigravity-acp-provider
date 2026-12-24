@@ -965,8 +965,8 @@ describe("AntigravityRuntime", () => {
 			new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent, "report-bytes", ...(usage ? [JSON.stringify(usage)] : [])] });
 		const sent = (writer: { message: { content: Array<{ type: string; text?: string }> } }) =>
 			Number(/Bytes: (\d+)/u.exec(writer.message.content.map((block) => block.text ?? "").join(""))?.[1]);
-		const run = async (runtime: AntigravityRuntime, context: Context, sessionId: string) => {
-			const writer = runtime.stream(model, context, { sessionId, apiKey: MANAGED_AUTH_MARKER });
+		const run = async (runtime: AntigravityRuntime, context: Context, sessionId: string, target = model) => {
+			const writer = runtime.stream(target, context, { sessionId, apiKey: MANAGED_AUTH_MARKER });
 			for await (const _event of writer.stream) { /* drain */ }
 			return writer;
 		};
@@ -1015,6 +1015,64 @@ describe("AntigravityRuntime", () => {
 					expect(sent(writer)).toBe(170_000);
 					messages = [...messages, writer.message];
 				}
+			} finally { await runtime.close(); }
+		});
+
+		it("stops trusting the previous model's reported window after a warm model switch, keeping its resident usage", async () => {
+			const runtime = new AntigravityRuntime(reportBytes({ size: 1_000_000, used: 10_000 }));
+			try {
+				const first = await run(runtime, { messages: [{ role: "user", content: "a".repeat(100), timestamp: 1 }] }, "budget-switch");
+				expect(first.message.errorMessage).toBeUndefined();
+				const messages: Context["messages"] = [{ role: "user", content: "a".repeat(100), timestamp: 1 }, first.message];
+				// 50,000 - 1,000 max output - 32,768 overhead - 10,000 resident leaves 6,232 tokens (12,464 bytes).
+				// The old model's reported 1,000,000-token window would have allowed 50,000 bytes.
+				const small = { ...model, id: "gemini-small", contextWindow: 50_000, maxTokens: 1_000 };
+				const tooBig = await run(runtime, { messages: [...messages, { role: "user", content: "b".repeat(50_000), timestamp: 2 }] }, "budget-switch", small);
+				expect(tooBig.message.errorMessage).toMatch(/budget/u);
+				const next = await run(runtime, { messages: [...messages, { role: "user", content: "c".repeat(10_000), timestamp: 3 }] }, "budget-switch", small);
+				expect(next.message.errorMessage).toBeUndefined();
+				expect(sent(next)).toBe(10_000);
+			} finally { await runtime.close(); }
+		});
+
+		it("counts the Pi instructions of a restored session as resident", async () => {
+			const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-runtime-resident-"));
+			const store = new AcpSessionStore(path.join(directory, "sessions.json"));
+			const instructions = "p".repeat(100_000);
+			// 150,000 - 8,192 max output - 32,768 overhead leaves 109,040 tokens; the instructions use 50,000 of them.
+			const target = { ...model, contextWindow: 150_000 };
+			const first = new AntigravityRuntime(reportBytes(), "default", store);
+			const second = new AntigravityRuntime(reportBytes(), "default", store);
+			try {
+				const opening = await run(first, { systemPrompt: instructions, messages: [{ role: "user", content: "hi", timestamp: 1 }] }, "budget-restored", target);
+				expect(opening.message.errorMessage).toBeUndefined();
+				await first.close();
+				const messages: Context["messages"] = [{ role: "user", content: "hi", timestamp: 1 }, opening.message];
+				const tooBig = await run(second, { systemPrompt: instructions, messages: [...messages, { role: "user", content: "b".repeat(130_000), timestamp: 2 }] }, "budget-restored", target);
+				expect((await second.snapshot()).processes[0]?.restored).toBe(true);
+				expect(tooBig.message.errorMessage).toMatch(/budget/u);
+				const next = await run(second, { systemPrompt: instructions, messages: [...messages, { role: "user", content: "c".repeat(100_000), timestamp: 3 }] }, "budget-restored", target);
+				expect(next.message.errorMessage).toBeUndefined();
+				expect(sent(next)).toBe(100_000);
+			} finally {
+				await Promise.allSettled([first.close(), second.close()]);
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
+		});
+
+		it("counts the arguments and results of a Pi MCP call as resident text", async () => {
+			// Driven through the call path directly: the real bridge needs a loopback socket.
+			const runtime = new AntigravityRuntime(reportBytes());
+			try {
+				const internals = runtime as unknown as { requestPiTool(binding: unknown, call: unknown): Promise<unknown> };
+				const prompt = { phase: "detached", tools: new Map<string, { resolve(result: unknown): void }>(), shown: [] };
+				const binding = { unreportedBytes: 0, permission: undefined, prompt };
+				const answered = internals.requestPiTool(binding, { id: "call-1", name: "echo", arguments: { text: "x".repeat(1_000) } });
+				const argumentBytes = Buffer.byteLength(JSON.stringify({ text: "x".repeat(1_000) }), "utf8");
+				expect(binding.unreportedBytes).toBe(argumentBytes);
+				prompt.tools.get("call-1")!.resolve({ content: [{ type: "text", text: "r".repeat(72_000) }, { type: "image", data: "aGVsbG8=", mimeType: "image/png" }] });
+				await answered;
+				expect(binding.unreportedBytes).toBe(argumentBytes + 72_000);
 			} finally { await runtime.close(); }
 		});
 

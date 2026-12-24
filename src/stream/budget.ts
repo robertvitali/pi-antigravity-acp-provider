@@ -36,6 +36,8 @@ export interface PromptBudget {
 	reservedTextBytes?: number;
 }
 
+const BUDGET_ERROR = "The Antigravity ACP request exceeds the transport or model-window budget";
+
 export function textBytes(text: string): number {
 	return Buffer.byteLength(text, "utf8");
 }
@@ -84,7 +86,8 @@ export function promptImageCount(prompt: readonly ContentBlock[]): number {
  * The most text bytes one request may carry: the lesser of the transport budget and the room left in
  * the model window (window minus max output, tool schemas, fixed overhead, active images and the
  * usage already resident), the latter converted at the conservative fallback rate. Reserved text is
- * not subtracted here.
+ * not subtracted here. A window with less than no room (negative, before any text) fails the request
+ * whatever its text size, so a request of images only cannot slip through; exactly zero room is valid.
  */
 export function textLimitBytes(budget: PromptBudget = {}, imageCount = 0): number {
 	const transport = Math.min(count(budget.transportBytes, MAX_PROMPT_TEXT_BYTES), MAX_PROMPT_TEXT_BYTES);
@@ -96,7 +99,8 @@ export function textLimitBytes(budget: PromptBudget = {}, imageCount = 0): numbe
 		WINDOW_OVERHEAD_TOKENS -
 		imageCount * IMAGE_TOKEN_ESTIMATE -
 		count(budget.residentTokens, 0);
-	return Math.max(0, Math.min(transport, roomTokens * FALLBACK_BYTES_PER_TOKEN));
+	if (roomTokens < 0) throw new AntigravityAcpError("invalid_input", BUDGET_ERROR);
+	return Math.min(transport, roomTokens * FALLBACK_BYTES_PER_TOKEN);
 }
 
 /** What one request may carry once the reserved text (added by the caller) is set aside. */
@@ -107,7 +111,7 @@ export function availableTextBytes(budget: PromptBudget = {}, imageCount = 0): n
 /** Throws when the text of `prompt` plus the reserved text exceeds either budget. Never echoes content. */
 export function assertPromptFits(prompt: readonly ContentBlock[], budget: PromptBudget = {}): void {
 	if (promptTextBytes(prompt) > availableTextBytes(budget, promptImageCount(prompt))) {
-		throw new AntigravityAcpError("invalid_input", "The Antigravity ACP request exceeds the transport or model-window budget");
+		throw new AntigravityAcpError("invalid_input", BUDGET_ERROR);
 	}
 }
 

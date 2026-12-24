@@ -251,7 +251,8 @@ describe("prompt context budget", () => {
 		];
 		// The continuation label and the current request travel in the same budget as the instructions.
 		const tail = promptTexts(buildPromptParts({ messages }, true).prompt).reduce((total, text) => total + bytes(text), 0);
-		const systemPrompt = "s".repeat(LIMIT - tail - INSTRUCTIONS_HEADING.length - SECTION_SEPARATOR.length - room);
+		const systemLength = LIMIT - tail - INSTRUCTIONS_HEADING.length - SECTION_SEPARATOR.length - room;
+		const systemPrompt = "s".repeat(systemLength);
 		const context: Context = { systemPrompt, messages };
 		let failure: unknown;
 		try {
@@ -263,33 +264,39 @@ describe("prompt context budget", () => {
 		expect((failure as AntigravityAcpError).code).toBe("invalid_input");
 		expect((failure as Error).message).not.toMatch(/SECRET_RESULT|sss/u);
 
-		// The same room holds the history heading and a short entry, so the failure above came from
-		// the pinned labels, not from the heading.
+		// The control's current request is shorter than the failing case's tail, so its instructions are
+		// longer by the difference: the history section gets exactly the same room in both. That room holds
+		// the history heading and a short entry, so the failure above came from the pinned labels.
+		const controlPrompt = "s".repeat(systemLength + tail - bytes("new"));
 		const plain = buildPromptParts(
-			{ systemPrompt, messages: [{ role: "user", content: "old", timestamp: 1 }, { role: "user", content: "new", timestamp: 2 }] },
+			{ systemPrompt: controlPrompt, messages: [{ role: "user", content: "old", timestamp: 1 }, { role: "user", content: "new", timestamp: 2 }] },
 			true,
 		);
 		expect(resourceText(plain.prompt[0])).toBe(
-			`${INSTRUCTIONS_HEADING}${systemPrompt}${SECTION_SEPARATOR}${HISTORY_HEADING}\n\n## User\n\`\`\`\nold\n\`\`\``,
+			`${INSTRUCTIONS_HEADING}${controlPrompt}${SECTION_SEPARATOR}${HISTORY_HEADING}\n\n## User\n\`\`\`\nold\n\`\`\``,
 		);
 		expect(plain.prompt.at(-1)).toEqual({ type: "text", text: "new" });
 	});
 
 	it("never splits a surrogate pair when truncating a body", () => {
-		// Varying one label by a single character shifts the cut point across both parities.
-		for (const provider of ["antigravity-acp", "antigravity-acpx"]) {
+		// Varying one label by a single character shifts the cut point across every alignment of the
+		// four-byte sequence. The body is far above the budget, so the truncator always runs.
+		for (const provider of ["antigravity-acp", "antigravity-acpx", "antigravity-acpxx", "antigravity-acpxxx"]) {
 			const context: Context = {
 				messages: [
 					{ role: "user", content: "inspect", timestamp: 1 },
 					assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: {} }], provider),
-					toolResult(`${"\u{1F600}".repeat(20_000)}END`),
+					toolResult(`${"\u{1F600}".repeat(60_000)}END`),
 				],
 			};
 			const text = resourceText(buildPromptParts(context, true).prompt[0]);
 			expect(bytes(text)).toBeLessThanOrEqual(LIMIT);
+			expect(text).toContain("[truncated]");
 			expect(text).toContain("\u{1F600}END");
-			// With the u flag, a surrogate class only matches unpaired halves.
+			// With the u flag, a surrogate class only matches unpaired halves; a cut inside the byte
+			// sequence would decode to a replacement character instead.
 			expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
+			expect(text).not.toContain("\uFFFD");
 		}
 	});
 
