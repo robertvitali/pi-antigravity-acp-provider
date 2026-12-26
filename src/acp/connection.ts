@@ -67,7 +67,7 @@ export class AntigravityAcpConnection {
 	private readonly expectedIdentity?: AntigravityExpectedIdentity;
 	private readonly onVersionDrift?: (reportedVersion: string) => void;
 	private driftReported = false;
-	/** Keyed by the request object itself, which the SDK hands to the transport unchanged. */
+	/** Keyed by a copy of the request made for one submission, which the SDK hands to the transport unchanged. */
 	private readonly promptDispatch = new WeakMap<object, () => void>();
 
 	constructor(options: AntigravityConnectionOptions) {
@@ -289,8 +289,10 @@ export class AntigravityAcpConnection {
 			await this.initialize(signal);
 			if (signal?.aborted) throw abortError();
 		}
-		if (onDispatch) this.promptDispatch.set(request, onDispatch);
-		const pending = this.connection.prompt(request);
+		// Its own object per submission, so a caller reusing a request never triggers another call's callback.
+		const submitted = onDispatch ? { ...request } : request;
+		if (onDispatch) this.promptDispatch.set(submitted, onDispatch);
+		const pending = this.connection.prompt(submitted);
 		if (!signal) return this.withDeadline(pending, PROMPT_TIMEOUT_MS, "session/prompt");
 
 		return new Promise<PromptResponse>((resolve, reject) => {

@@ -19,6 +19,21 @@ describe("AntigravityAcpConnection", () => {
 			await expect(connection.resumeSession("fake-session", process.cwd())).resolves.toHaveProperty("modes");
 		} finally { await connection.close(); }
 	});
+	it("reports each prompt dispatch once to its own caller when a request object is reused", async () => {
+		const connection = new AntigravityAcpConnection({ cwd: path.dirname(fakeAgent), command: process.execPath, args: [fakeAgent, "report-bytes"] });
+		try {
+			await connection.initialize();
+			const { sessionId } = await connection.newSession(process.cwd());
+			const request = { sessionId, prompt: [{ type: "text" as const, text: "hi" }] };
+			const first = vi.fn(), second = vi.fn();
+			// Both are submitted before the SDK's write queue runs.
+			await Promise.all([connection.prompt(request, undefined, first), connection.prompt(request, undefined, second)]);
+			expect([first.mock.calls.length, second.mock.calls.length]).toEqual([1, 1]);
+			// A later call without a callback must not reach an earlier one.
+			await connection.prompt(request);
+			expect([first.mock.calls.length, second.mock.calls.length]).toEqual([1, 1]);
+		} finally { await connection.close(); }
+	});
 	it("ignores known browser-launch stdout noise", async () => {
 		const connection = new AntigravityAcpConnection({
 			cwd: path.dirname(fakeAgent),
