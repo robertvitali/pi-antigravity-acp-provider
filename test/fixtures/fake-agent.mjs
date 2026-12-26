@@ -205,6 +205,26 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
 		}
+		// Refuses a request above a byte threshold with the given JSON-RPC error code, appending nothing to its
+		// context. argv[3] is JSON: { threshold, code, usage?, thought? }; usage is reported and `thought` bytes of
+		// thinking are emitted before the refusal, as an agent that had already begun may.
+		if (scenario === "reject-bytes") {
+			const config = JSON.parse(process.argv[3]);
+			let total = 0;
+			for (const block of params.prompt) {
+				if (block.type === "text") total += Buffer.byteLength(block.text, "utf8");
+				else if (block.type === "resource" && typeof block.resource?.text === "string") total += Buffer.byteLength(block.resource.text, "utf8");
+			}
+			if (total > config.threshold) {
+				if (config.usage) send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "usage_update", ...config.usage } } });
+				if (config.thought) send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "x".repeat(config.thought) } } } });
+				send({ jsonrpc: "2.0", id, error: { code: config.code, message: "Request refused" } });
+				continue;
+			}
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Bytes: ${total}` } } } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			continue;
+		}
 		const lateResult = params.prompt.some((block) => block.type === "resource" && block.resource?.text?.includes("late-result"));
 		if (text.includes("bridge") && mcpServer && !lateResult) {
 			bridgePromptId = id;

@@ -109,6 +109,11 @@ export class PiMcpBridge {
 		return [head, ...lines].join("\n");
 	}
 
+	/** What `tools/list` returns: the descriptors the agent really holds, after projection. */
+	advertisedTools(): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> {
+		return this.tools.map((tool) => ({ name: tool.mcpName, description: tool.description, inputSchema: tool.inputSchema }));
+	}
+
 	permitsAcpTool(meta: unknown): boolean {
 		if (!meta || typeof meta !== "object") return false;
 		const metadata = meta as Record<string, unknown>;

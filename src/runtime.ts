@@ -37,7 +37,7 @@ import {
 } from "./mcp/bridge.js";
 import type { PermissionMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
-import { FALLBACK_BYTES_PER_TOKEN, assertPromptFits, messagesTextBytes, promptTextBytes, sessionBudget, textBytes } from "./stream/budget.js";
+import { FALLBACK_BYTES_PER_TOKEN, assertPromptFits, promptImageCount, promptTextBytes, restoredResident, sessionBudget, textBytes } from "./stream/budget.js";
 import { type PromptParts, buildPromptParts } from "./stream/context.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
@@ -138,8 +138,19 @@ interface Binding {
 	usage?: AcpContextUsage;
 	/** UTF-8 bytes of text sent to or received from the session since `usage` was last reported. */
 	unreportedBytes: number;
-	/** A restored session reports nothing until its next turn; its seen history is estimated once. */
+	/** Images sent to or received from the session since `usage` was last reported, one flat allowance each. */
+	unreportedImages: number;
+	/** Bumped by every applied report, so undoing a charge never reaches back across one. */
+	usageRevision: number;
+	/** A restored session that reported nothing has its seen history estimated once. */
 	residentEstimated: boolean;
+}
+
+/** What one prompt added to the unreported counters, kept so a definitive rejection can undo exactly that. */
+interface PromptCharge {
+	bytes: number;
+	images: number;
+	revision: number;
 }
 
 export interface PermissionView {
@@ -483,6 +494,7 @@ export class AntigravityRuntime {
 			binding = await this.getBinding(key, model, acpModelId, options.apiKey, tools, options.signal);
 		}
 		let prompt: ActivePrompt | undefined;
+		let charge: PromptCharge | undefined;
 		let settle: (() => void) | undefined;
 		let acpPromptEnded = false;
 		let onAbort: (() => void) | undefined;
@@ -496,6 +508,7 @@ export class AntigravityRuntime {
 				if (binding.usage) {
 					binding.unreportedBytes += binding.usage.used * FALLBACK_BYTES_PER_TOKEN;
 					delete binding.usage;
+					binding.usageRevision += 1;
 				}
 			}
 
@@ -513,20 +526,29 @@ export class AntigravityRuntime {
 			// finished request is checked as a whole.
 			const cliGuide = this.toolSchemaDir !== undefined && binding.bridge ? binding.bridge.cliToolGuide() : undefined;
 			const guide = fresh ? cliGuide : undefined;
+			// The tool descriptors the agent actually holds: none without an advertised MCP server.
+			const advertised = binding.bridge?.advertisedTools() ?? [];
+			const windowInput = { contextWindow: model.contextWindow, maxOutputTokens: model.maxTokens, tools: advertised };
 			if (!binding.residentEstimated) {
-				// A restored session already holds its messages, the Pi instructions and the tool guide.
+				// A restored session that reported nothing holds what earlier requests carried, which was
+				// bounded per request, not the whole Pi transcript. A session never prompted holds nothing.
 				binding.residentEstimated = true;
-				binding.unreportedBytes +=
-					messagesTextBytes(context.messages.slice(0, binding.messageCount)) +
-					textBytes(context.systemPrompt ?? "") +
-					(cliGuide === undefined ? 0 : textBytes(cliGuide));
+				if (!fresh) {
+					const resident = restoredResident({
+						seen: context.messages.slice(0, unseenStart),
+						provider: model.provider,
+						instructionBytes: textBytes(context.systemPrompt ?? "") + (cliGuide === undefined ? 0 : textBytes(cliGuide)),
+						empty: sessionBudget({ ...windowInput, usage: undefined, unreportedBytes: 0, reservedTextBytes: 0 }),
+					});
+					binding.unreportedBytes += resident.bytes;
+					binding.unreportedImages += resident.images;
+				}
 			}
 			const budget = sessionBudget({
-				contextWindow: model.contextWindow,
-				maxOutputTokens: model.maxTokens,
-				tools,
+				...windowInput,
 				usage: binding.usage,
 				unreportedBytes: binding.unreportedBytes,
+				unreportedImages: binding.unreportedImages,
 				reservedTextBytes: guide === undefined ? 0 : textBytes(guide),
 			});
 			const parts = adaptPromptToCapabilities(
@@ -536,7 +558,6 @@ export class AntigravityRuntime {
 			if (guide !== undefined) parts.prompt.unshift({ type: "text", text: guide });
 			// Enforced on what is finally sent, so nothing added or rewritten above escapes it.
 			assertPromptFits(parts.prompt, { ...budget, reservedTextBytes: 0 });
-			binding.unreportedBytes += promptTextBytes(parts.prompt);
 			if (options.signal?.aborted) throw abortError();
 			options.ownedAssertLive?.();
 			const started: ActivePrompt = {
@@ -565,6 +586,10 @@ export class AntigravityRuntime {
 			};
 			options.signal?.addEventListener("abort", onAbort, { once: true });
 			options.ownedAssertLive?.();
+			// Charged after the last local guard: only a request that is really dispatched can enter context.
+			charge = { bytes: promptTextBytes(parts.prompt), images: promptImageCount(parts.prompt), revision: binding.usageRevision };
+			binding.unreportedBytes += charge.bytes;
+			binding.unreportedImages += charge.images;
 			const response = await binding.connection.prompt({
 				sessionId: binding.session.sessionId,
 				prompt: parts.prompt,
@@ -594,6 +619,12 @@ export class AntigravityRuntime {
 			// A cancelled prompt reports the cancellation, even when the agent ignored
 			// session/cancel and the forced close rejected the prompt instead.
 			const failure = prompt?.cancelReason !== undefined && !isAbort(error) ? abortError() : error;
+			// A request the agent definitively refused never entered its context. Anything ambiguous (timeout,
+			// cancel, internal error) keeps the charge, and a newer report already superseded it.
+			if (charge && !acpPromptEnded && prompt?.cancelReason === undefined && rejectedAsInvalidParams(error) && binding.usageRevision === charge.revision) {
+				binding.unreportedBytes = Math.max(0, binding.unreportedBytes - charge.bytes);
+				binding.unreportedImages = Math.max(0, binding.unreportedImages - charge.images);
+			}
 			(prompt?.writer ?? writer).fail(failure, isAbort(failure));
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
@@ -804,10 +835,18 @@ export class AntigravityRuntime {
 		const cwd = process.cwd();
 		let binding: Binding | undefined;
 		let bridge: PiMcpBridge | undefined;
+		let restoring: { sessionId: string; usage: AcpContextUsage | undefined } | undefined;
 		const connection = this.connectionFactory({
 			cwd,
 			handlers: {
-				onUpdate: (notification) => this.consumeUpdate(binding, notification),
+				onUpdate: (notification) => {
+					if (binding) { this.consumeUpdate(binding, notification); return; }
+					// A restore may report usage before its binding exists; only the session being restored counts.
+					if (restoring && notification.sessionId === restoring.sessionId) {
+						const usage = contextUsageFromUpdate(notification);
+						if (usage) restoring.usage = usage;
+					}
+				},
 				onPermission: (request) => this.requestPermission(binding, request),
 			},
 		});
@@ -831,19 +870,23 @@ export class AntigravityRuntime {
 			if (saved?.cwd === cwd) {
 				if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
 					try {
+						restoring = { sessionId: saved.acpSessionId, usage: undefined };
 						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal);
 						session = { sessionId: saved.acpSessionId, ...resumed };
 						restored = true;
 					} catch {
 						// Some Antigravity builds advertise the draft method before implementing it.
+						restoring = undefined;
 					}
 				}
 				if (!session && initialize.agentCapabilities?.loadSession === true) {
 					try {
+						restoring = { sessionId: saved.acpSessionId, usage: undefined };
 						const loaded = await connection.loadSession(saved.acpSessionId, cwd, mcpServers, signal);
 						session = { sessionId: saved.acpSessionId, ...loaded };
 						restored = true;
 					} catch {
+						restoring = undefined;
 						this.sessionStore?.remove(saved.piSessionId);
 					}
 				}
@@ -857,8 +900,18 @@ export class AntigravityRuntime {
 				await connection.setMode(session.sessionId, this.permissionMode, signal);
 			}
 			const currentModel = session.models?.currentModelId;
-			if (currentModel !== acpModelId) await connection.setModel(session.sessionId, acpModelId, signal);
+			// A report made before the model changed describes the previous model's window: it stays
+			// resident usage, but its size is not the new model's capacity.
+			let carriedTokens: number | undefined;
+			if (currentModel !== acpModelId) {
+				await connection.setModel(session.sessionId, acpModelId, signal);
+				if (restoring?.usage) {
+					carriedTokens = restoring.usage.used;
+					restoring.usage = undefined;
+				}
+			}
 			this.assertActive();
+			const reported = restored ? restoring?.usage : undefined;
 			const createdBinding: Binding = {
 				key,
 				cwd,
@@ -877,8 +930,13 @@ export class AntigravityRuntime {
 				toolFingerprint: piToolFingerprint(tools),
 				piSessionId,
 				restored,
-				unreportedBytes: 0,
-				residentEstimated: !restored,
+				...(reported ? { usage: reported } : {}),
+				// A report made on the current model supersedes the carried usage of the previous one.
+				unreportedBytes: reported ? 0 : (carriedTokens ?? 0) * FALLBACK_BYTES_PER_TOKEN,
+				unreportedImages: 0,
+				usageRevision: 0,
+				// A report, or the carried usage of one, replaces estimating the restored history.
+				residentEstimated: !restored || carriedTokens !== undefined || reported !== undefined,
 			};
 			binding = createdBinding;
 			this.persistBinding(createdBinding);
@@ -934,6 +992,7 @@ export class AntigravityRuntime {
 				invocation,
 				resolve: (result) => {
 					resident.unreportedBytes += callToolResultBytes(result);
+					resident.unreportedImages += result.content.filter((block) => block.type === "image").length;
 					resolve(result);
 				},
 				timer: prompt.phase === "attached" ? this.armToolTimer(prompt, invocation.id) : undefined,
@@ -1023,14 +1082,18 @@ export class AntigravityRuntime {
 	}
 
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
-		const prompt = binding?.prompt;
-		if (!binding || !prompt || notification.sessionId !== binding.session.sessionId) return;
+		if (!binding || notification.sessionId !== binding.session.sessionId) return;
+		// Usage describes the session, not a Pi turn: it applies whether or not a prompt is running.
 		const usage = contextUsageFromUpdate(notification);
 		if (usage) {
 			binding.usage = usage;
 			binding.unreportedBytes = 0;
+			binding.unreportedImages = 0;
+			binding.usageRevision += 1;
 			return;
 		}
+		const prompt = binding.prompt;
+		if (!prompt) return;
 		const activities = mapSessionUpdate(notification);
 		for (const activity of activities) {
 			if (activity.type === "text" || activity.type === "thought") binding.unreportedBytes += textBytes(activity.delta);
@@ -1267,6 +1330,12 @@ function callToolResultBytes(result: CallToolResult): number {
 	let total = 0;
 	for (const block of result.content) if (block.type === "text") total += textBytes(block.text);
 	return total;
+}
+
+/** Whether the agent refused the request with a structured JSON-RPC invalid-params error (never judged by text). */
+function rejectedAsInvalidParams(error: unknown): boolean {
+	const code = (value: unknown): unknown => (value !== null && typeof value === "object" ? (value as { code?: unknown }).code : undefined);
+	return code(error) === -32602 || code((error as { cause?: unknown } | null | undefined)?.cause) === -32602;
 }
 
 function toolFailure(text: string): CallToolResult {

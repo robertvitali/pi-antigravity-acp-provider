@@ -1,10 +1,14 @@
-import type { Context, Model } from "@earendil-works/pi-ai";
+import { RequestError } from "@agentclientprotocol/sdk";
+import type { AssistantMessage, Context, Message, Model } from "@earendil-works/pi-ai";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
+
+import { PiMcpBridge } from "../src/mcp/bridge.js";
+import { promptTextBytes } from "../src/stream/budget.js";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
@@ -27,7 +31,188 @@ const model: Model<"antigravity-acp"> = {
 	maxTokens: 8_192,
 };
 
+// In-process ACP harness: notifications are delivered synchronously under test control.
+function budgetHarness(options: {
+	store?: AcpSessionStore;
+	load?: boolean;
+	http?: boolean;
+	onRestore?: (emit: (notification: any) => void) => void;
+	onPrompt?: (emit: (notification: any) => void, count: number) => void;
+} = {}) {
+	let emit!: (notification: any) => void;
+	let count = 0;
+	const session = { sessionId: "fake-session", modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] }, models: { currentModelId: model.id, availableModels: [] } };
+	const process = { alive: true, exited: new Promise(() => {}) };
+	const prompt = vi.fn(async (_params: { prompt: any[] }) => { options.onPrompt?.(emit, ++count); return { stopReason: "end_turn" }; });
+	const restore = vi.fn(async () => { options.onRestore?.(emit); return session; });
+	const runtime = new AntigravityRuntime((params) => {
+		emit = (notification) => { void params.handlers!.onUpdate!(notification); };
+		return {
+			process, prompt, initialize: async () => ({ authMethods: [{ id: "oauth-personal" }], agentCapabilities: { promptCapabilities: { image: true, embeddedContext: true }, mcpCapabilities: { http: options.http === true }, sessionCapabilities: options.load ? {} : { resume: {} }, loadSession: true } }),
+			newSession: async () => session, loadSession: restore, resumeSession: restore,
+			setModel: async () => {}, close: async () => { process.alive = false; },
+		} as unknown as AntigravityAcpConnection;
+	}, "default", options.store);
+	return { runtime, prompt, restore, emit: (notification: any) => emit(notification) };
+}
+
+function memoryBudgetStore(): AcpSessionStore {
+	const values = new Map<string, any>();
+	return { get: (id: string) => values.get(id), save: (value: any) => values.set(value.piSessionId, value), remove: (id: string) => values.delete(id) } as unknown as AcpSessionStore;
+}
+
+const budgetModel = { ...model, contextWindow: 150_000, maxTokens: 8_192 };
+const smallBudgetModel = { ...model, contextWindow: 50_000, maxTokens: 1_000 };
+const budgetText = (content: string, timestamp = 1): Message => ({ role: "user", content, timestamp });
+const budgetImage = (timestamp: number): Message => ({ role: "user", content: [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }], timestamp });
+const budgetUsage = (size: number, used: number, sessionId = "fake-session") => ({ sessionId, update: { sessionUpdate: "usage_update", size, used } });
+async function budgetTurn(harness: ReturnType<typeof budgetHarness>, messages: Message[], selected = budgetModel, tools?: Context["tools"]) {
+	const writer = harness.runtime.stream(selected, { messages, ...(tools ? { tools } : {}) }, { sessionId: "pi-test" });
+	for await (const event of writer.stream) { void event; }
+	return writer.message;
+}
+
 describe("AntigravityRuntime", () => {
+	it.each([false, true])("reserves only tool descriptors actually advertised (HTTP: %s)", async (http) => {
+		const start = vi.spyOn(PiMcpBridge.prototype, "start").mockImplementation(async function (this: PiMcpBridge) {
+			return this.empty ? undefined : { type: "http", name: "pi-bridge", url: "http://127.0.0.1:1/mcp", headers: [] };
+		});
+		const h = budgetHarness({ http });
+		try {
+			const tools = [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }, { examples: ["x".repeat(40_000)] }) }];
+			expect((await budgetTurn(h, [budgetText("hi")], smallBudgetModel, tools)).errorMessage).toBeUndefined();
+			expect(h.prompt).toHaveBeenCalledTimes(1);
+		} finally { await h.runtime.close(); start.mockRestore(); }
+	});
+	it("reserves retained tool descriptions but not unsupported schemas", async () => {
+		const start = vi.spyOn(PiMcpBridge.prototype, "start").mockImplementation(async function (this: PiMcpBridge) {
+			return this.empty ? undefined : { type: "http", name: "pi-bridge", url: "http://127.0.0.1:1/mcp", headers: [] };
+		});
+		const large = budgetHarness({ http: true }), unsupported = budgetHarness({ http: true });
+		try {
+			expect((await budgetTurn(large, [budgetText("hi")], smallBudgetModel, [{ name: "echo", description: "y".repeat(40_000), parameters: Type.Object({}) }])).errorMessage).toMatch(/budget/u);
+			expect((await budgetTurn(unsupported, [budgetText("hi")], smallBudgetModel, [{ name: "echo", description: "Echo", parameters: Type.String({ examples: ["x".repeat(40_000)] }) }])).errorMessage).toBeUndefined();
+		} finally { await large.runtime.close(); await unsupported.runtime.close(); start.mockRestore(); }
+	});
+	it("charges previously sent images only to the model budget", async () => {
+		const h = budgetHarness();
+		try {
+			const opening = [budgetImage(1)], reply = await budgetTurn(h, opening, smallBudgetModel);
+			expect(reply.errorMessage).toBeUndefined();
+			expect((await budgetTurn(h, [...opening, reply, budgetImage(2)], smallBudgetModel)).errorMessage).toMatch(/budget/u);
+			expect(h.prompt).toHaveBeenCalledTimes(1);
+		} finally { await h.runtime.close(); }
+	});
+	it("charges an image delivered in an MCP tool result", async () => {
+		const h = budgetHarness();
+		try {
+			// Resolve the same pending call used by the bridge, then check the next-turn admission.
+			const opening = [budgetText("hi")], reply = await budgetTurn(h, opening, smallBudgetModel);
+			const runtime = h.runtime as any;
+			const binding = await [...runtime.bindings.values()][0] as any;
+			const pending = { phase: "detached", tools: new Map(), shown: [] };
+			binding.prompt = pending;
+			const result = runtime.requestPiTool(binding, { id: "call", name: "echo", arguments: {} });
+			pending.tools.get("call").resolve({ content: [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }] });
+			await result;
+			binding.prompt = undefined;
+			expect((await budgetTurn(h, [...opening, reply, budgetImage(2)], smallBudgetModel)).errorMessage).toMatch(/budget/u);
+			expect(h.prompt).toHaveBeenCalledTimes(1);
+		} finally { await h.runtime.close(); }
+	});
+	it.each(["thinking", "image"])("counts resident restore %s without rendering history", async (kind) => {
+		const store = memoryBudgetStore();
+		const first = budgetHarness({ store, onPrompt: (emit) => { if (kind === "thinking") emit({ sessionId: "fake-session", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "x".repeat(30_000) } } }); } });
+		const restored = budgetHarness({ store });
+		try {
+			const opening = [kind === "image" ? budgetImage(1) : budgetText("hello")];
+			const reply = await budgetTurn(first, opening, smallBudgetModel);
+			await first.runtime.close();
+			const result = await budgetTurn(restored, [...opening, reply, kind === "image" ? budgetImage(2) : budgetText("z".repeat(5_000), 2)], smallBudgetModel);
+			expect(result.errorMessage).toMatch(/budget/u);
+			expect(result.content).toEqual([]);
+			expect(restored.prompt).not.toHaveBeenCalled();
+		} finally { await first.runtime.close(); await restored.runtime.close(); }
+	});
+	it("does not charge before the final ownership guard", async () => {
+		const h = budgetHarness();
+		try {
+			let guard = 0;
+			const writer = h.runtime.stream(budgetModel, { messages: [budgetText("a".repeat(170_000))] }, { sessionId: "pi-test", ownedAssertLive: () => { if (++guard === 6) throw new Error("no dispatch"); } });
+			for await (const event of writer.stream) { void event; }
+			expect(writer.message.errorMessage).toContain("no dispatch");
+			expect(h.prompt).not.toHaveBeenCalled();
+			expect((await budgetTurn(h, [budgetText("b".repeat(100_000))])).errorMessage).toBeUndefined();
+		} finally { await h.runtime.close(); }
+	});
+	it.each(["ambiguous", "new report"])("keeps accounting on rejection with %s", async (kind) => {
+		const h = budgetHarness({ onPrompt: (emit, count) => {
+			if (count !== 1) return;
+			if (kind === "new report") { emit(budgetUsage(150_000, 100_000)); throw RequestError.invalidParams(); }
+			throw new Error("invalid params");
+		} });
+		try {
+			expect((await budgetTurn(h, [budgetText("a".repeat(170_000))])).errorMessage).toBeDefined();
+			expect((await budgetTurn(h, [budgetText("b".repeat(100_000))])).errorMessage).toMatch(/budget/u);
+			expect(h.prompt).toHaveBeenCalledTimes(1);
+		} finally { await h.runtime.close(); }
+	});
+	it("does not charge a definitive invalid-params rejection", async () => {
+		const h = budgetHarness({ onPrompt: (_emit, count) => { if (count === 1) throw RequestError.invalidParams(); } });
+		try {
+			expect((await budgetTurn(h, [budgetText("a".repeat(170_000))])).errorMessage).toBeDefined();
+			expect((await budgetTurn(h, [budgetText("b".repeat(100_000))])).errorMessage).toBeUndefined();
+			expect(h.prompt).toHaveBeenCalledTimes(2);
+		} finally { await h.runtime.close(); }
+	});
+	it.each([false, true])("restores truncated history without charging omitted Pi bytes (load: %s)", async (load) => {
+		const store = memoryBudgetStore(), first = budgetHarness({ store }), restored = budgetHarness({ store, load });
+		try {
+			const opening = [budgetText("x".repeat(300_000)), budgetText("open", 2)];
+			const reply = await budgetTurn(first, opening);
+			expect(reply.errorMessage).toBeUndefined();
+			expect(promptTextBytes(first.prompt.mock.calls[0]![0].prompt)).toBeLessThanOrEqual(176_000);
+			expect(promptTextBytes(first.prompt.mock.calls[0]![0].prompt)).toBeGreaterThan(170_000);
+			await first.runtime.close();
+			const result = await budgetTurn(restored, [...opening, reply, budgetText("x", 3)]);
+			expect(restored.restore).toHaveBeenCalledTimes(1);
+			expect(result.errorMessage).toBeUndefined();
+		} finally { await first.runtime.close(); await restored.runtime.close(); }
+	});
+	it("does not treat an opaque restore as empty", async () => {
+		const store = memoryBudgetStore(), first = budgetHarness({ store }), restored = budgetHarness({ store });
+		try {
+			const opening = [budgetText("x".repeat(300_000)), budgetText("open", 2)];
+			const reply = await budgetTurn(first, opening);
+			await first.runtime.close();
+			const result = await budgetTurn(restored, [...opening, reply, budgetText("y".repeat(50_000), 3)]);
+			expect(result.errorMessage).toMatch(/budget/u);
+			expect(restored.prompt).not.toHaveBeenCalled();
+		} finally { await first.runtime.close(); await restored.runtime.close(); }
+	});
+	it.each([false, true])("uses current-session usage during restore (load: %s)", async (load) => {
+		const store = memoryBudgetStore(), first = budgetHarness({ store });
+		const restored = budgetHarness({ store, load, onRestore: (emit) => emit(budgetUsage(150_000, 1_000)) });
+		try {
+			const opening = [budgetText("x".repeat(300_000)), budgetText("open", 2)];
+			const reply = await budgetTurn(first, opening);
+			await first.runtime.close();
+			const result = await budgetTurn(restored, [...opening, reply, budgetText("y".repeat(50_000), 3)]);
+			expect(result.errorMessage).toBeUndefined();
+			expect(restored.prompt).toHaveBeenCalledTimes(1);
+		} finally { await first.runtime.close(); await restored.runtime.close(); }
+	});
+	it("uses current-session usage after settling and ignores another session", async () => {
+		const h = budgetHarness();
+		try {
+			const opening = [budgetText("x".repeat(170_000))], reply = await budgetTurn(h, opening);
+			h.emit(budgetUsage(150_000, 1_000, "other"));
+			expect((await budgetTurn(h, [...opening, reply, budgetText("y".repeat(100_000), 2)])).errorMessage).toMatch(/budget/u);
+			h.emit(budgetUsage(150_000, 1_000));
+			expect((await budgetTurn(h, [...opening, reply, budgetText("y".repeat(100_000), 2)])).errorMessage).toBeUndefined();
+			expect(h.prompt).toHaveBeenCalledTimes(2);
+		} finally { await h.runtime.close(); }
+	});
 	it.each([false, true])("reports bounded omission notices without tool text (supported tool: %s)", async (supported) => {
 		let servers: unknown;
 		const runtime = new AntigravityRuntime((options) => {
@@ -1094,6 +1279,20 @@ describe("AntigravityRuntime", () => {
 				// History fills what the guide and instructions leave, so the whole request lands just under the budget.
 				expect(sent(writer)).toBeLessThanOrEqual(176_000);
 				expect(sent(writer)).toBeGreaterThan(170_000);
+			} finally { await runtime.close(); }
+		});
+
+		it.each([[-32602, true], [-32603, false]])("undoes the charge through the real connection only for invalid params (code %s)", async (code, undone) => {
+			const runtime = new AntigravityRuntime((options) =>
+				new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent, "reject-bytes", JSON.stringify({ threshold: 150_000, code })] }));
+			try {
+				const refused = await run(runtime, { messages: [{ role: "user", content: "a".repeat(170_000), timestamp: 1 }] }, "budget-reject", budgetModel);
+				expect(refused.message.errorMessage).toContain(`${code}`);
+				const next = await run(runtime, { messages: [{ role: "user", content: "b".repeat(100_000), timestamp: 1 }] }, "budget-reject", budgetModel);
+				if (undone) {
+					expect(next.message.errorMessage).toBeUndefined();
+					expect(sent(next)).toBeGreaterThanOrEqual(100_000);
+				} else expect(next.message.errorMessage).toMatch(/budget/u);
 			} finally { await runtime.close(); }
 		});
 	});

@@ -20,6 +20,8 @@ export const WINDOW_OVERHEAD_TOKENS = 32_768;
 export const IMAGE_TOKEN_ESTIMATE = 8_192;
 /** Conservative fallback: one token per two UTF-8 bytes, so code and non-ASCII text are not undercounted. */
 export const FALLBACK_BYTES_PER_TOKEN = 2;
+/** Window left free of any estimate of a restored session's unreported content. */
+const RESTORED_HEADROOM_TOKENS = 1_024;
 
 /** Every field is optional; an absent or invalid value takes the production default. */
 export interface PromptBudget {
@@ -60,14 +62,19 @@ export function promptTextBytes(prompt: readonly ContentBlock[]): number {
 	return total;
 }
 
-/** UTF-8 bytes of the text in Pi messages (user and result text, assistant text, tool-call arguments). */
-export function messagesTextBytes(messages: readonly Message[]): number {
+/**
+ * UTF-8 bytes of the text in Pi messages (user and result text, assistant text, tool-call arguments).
+ * Thinking counts only for assistant messages of `thinkingProvider`: this session produced it and holds
+ * it, while history rendering never sends thinking, so another provider's is not resident.
+ */
+export function messagesTextBytes(messages: readonly Message[], thinkingProvider?: string): number {
 	let total = 0;
 	for (const message of messages) {
 		if (message.role === "assistant") {
 			for (const block of message.content) {
 				if (block.type === "text") total += textBytes(block.text);
 				else if (block.type === "toolCall") total += textBytes(safeJson(block.arguments));
+				else if (block.type === "thinking" && message.provider === thinkingProvider) total += textBytes(block.thinking);
 			}
 		} else if (typeof message.content === "string") {
 			total += textBytes(message.content);
@@ -91,16 +98,21 @@ export function promptImageCount(prompt: readonly ContentBlock[]): number {
  */
 export function textLimitBytes(budget: PromptBudget = {}, imageCount = 0): number {
 	const transport = Math.min(count(budget.transportBytes, MAX_PROMPT_TEXT_BYTES), MAX_PROMPT_TEXT_BYTES);
-	const windowTokens = count(budget.contextWindowTokens, DEFAULT_CONTEXT_WINDOW_TOKENS);
-	const roomTokens =
-		windowTokens -
+	const roomTokens = windowRoomTokens(budget, imageCount);
+	if (roomTokens < 0) throw new AntigravityAcpError("invalid_input", BUDGET_ERROR);
+	return Math.min(transport, roomTokens * FALLBACK_BYTES_PER_TOKEN);
+}
+
+/** Tokens left in the model window; negative when over. */
+function windowRoomTokens(budget: PromptBudget, imageCount: number): number {
+	return (
+		count(budget.contextWindowTokens, DEFAULT_CONTEXT_WINDOW_TOKENS) -
 		count(budget.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS) -
 		count(budget.toolSchemaTokens, 0) -
 		WINDOW_OVERHEAD_TOKENS -
 		imageCount * IMAGE_TOKEN_ESTIMATE -
-		count(budget.residentTokens, 0);
-	if (roomTokens < 0) throw new AntigravityAcpError("invalid_input", BUDGET_ERROR);
-	return Math.min(transport, roomTokens * FALLBACK_BYTES_PER_TOKEN);
+		count(budget.residentTokens, 0)
+	);
 }
 
 /** What one request may carry once the reserved text (added by the caller) is set aside. */
@@ -115,10 +127,66 @@ export function assertPromptFits(prompt: readonly ContentBlock[], budget: Prompt
 	}
 }
 
+export interface ResidentEstimate {
+	/** UTF-8 bytes of text, charged at the conservative fallback rate. */
+	bytes: number;
+	/** Images, charged at a flat model-token allowance each. */
+	images: number;
+}
+
+/**
+ * What a restored session that has reported nothing is estimated to hold. The Pi transcript is not the
+ * ACP transcript: history was truncated to fit each earlier request, so what the session received is
+ * capped at one request's allowance per request it ran, and the whole at the room the window had. The
+ * session's own replies (text, tool-call arguments, thinking) are what it produced and are added on top.
+ * Images count only for the user message each request carried (history renders them as a marker).
+ * `seen` is what the session has seen, up to and including its last reply; `instructionBytes` are the
+ * Pi instructions and tool guide; `empty` is the budget of a session holding nothing.
+ */
+export function restoredResident(input: {
+	seen: readonly Message[];
+	provider: string;
+	instructionBytes: number;
+	empty: PromptBudget;
+}): ResidentEstimate {
+	// An estimate never fills the window: a small first prompt must still reach the session, so that its
+	// usage report can replace the estimate.
+	const roomTokens = Math.max(0, windowRoomTokens(input.empty, 0) - RESTORED_HEADROOM_TOKENS);
+	const roomBytes = roomTokens * FALLBACK_BYTES_PER_TOKEN;
+	const perRequest = Math.min(count(input.empty.transportBytes, MAX_PROMPT_TEXT_BYTES), MAX_PROMPT_TEXT_BYTES);
+	const own = (message: Message | undefined): boolean => message?.role === "assistant" && message.provider === input.provider;
+	const replies = input.seen.filter(own);
+	// One request per reply, plus the last one when its reply is not among the messages seen.
+	const requests = replies.length + (own(input.seen.at(-1)) ? 0 : 1);
+	const received = messagesTextBytes(input.seen.filter((message) => !own(message))) + input.instructionBytes;
+	const bytes = Math.min(
+		Math.min(received, requests * perRequest) + messagesTextBytes(replies, input.provider),
+		roomBytes,
+	);
+	// The user message that was the latest at each request is the one whose images were sent.
+	const requested = new Set<number>();
+	let latestUser = -1;
+	for (let index = 0; index < input.seen.length; index += 1) {
+		const message = input.seen[index]!;
+		if (message.role === "user") latestUser = index;
+		else if (own(message) && latestUser >= 0) requested.add(latestUser);
+	}
+	if (!own(input.seen.at(-1)) && latestUser >= 0) requested.add(latestUser);
+	let images = 0;
+	for (const index of requested) {
+		const message = input.seen[index];
+		if (message?.role === "user" && typeof message.content !== "string") {
+			for (const block of message.content) if (block.type === "image") images += 1;
+		}
+	}
+	return { bytes, images: Math.max(0, Math.min(images, Math.floor((roomTokens - estimateTokens(bytes)) / IMAGE_TOKEN_ESTIMATE))) };
+}
+
 /**
  * The budget for one request on a session. A validated `usage_update` wins over the model's advertised
  * window. Resident usage is the last validated report plus an estimate of the bytes exchanged since
  * (or of everything, while the session has reported nothing), so it only ever reduces the window budget.
+ * `tools` are the descriptors the agent is actually given: none when no MCP server is advertised.
  */
 export function sessionBudget(input: {
 	contextWindow: number;
@@ -126,13 +194,16 @@ export function sessionBudget(input: {
 	tools: readonly unknown[];
 	usage: AcpContextUsage | undefined;
 	unreportedBytes: number;
+	/** Images sent to or received from the session since the last report, one flat allowance each. */
+	unreportedImages?: number;
 	reservedTextBytes: number;
 }): PromptBudget {
 	return {
 		contextWindowTokens: input.usage?.size ?? (input.contextWindow > 0 ? input.contextWindow : DEFAULT_CONTEXT_WINDOW_TOKENS),
 		maxOutputTokens: input.maxOutputTokens,
 		toolSchemaTokens: input.tools.length === 0 ? 0 : estimateTokens(textBytes(safeJson(input.tools))),
-		residentTokens: (input.usage?.used ?? 0) + estimateTokens(input.unreportedBytes),
+		residentTokens:
+			(input.usage?.used ?? 0) + estimateTokens(input.unreportedBytes) + count(input.unreportedImages, 0) * IMAGE_TOKEN_ESTIMATE,
 		reservedTextBytes: input.reservedTextBytes,
 	};
 }
