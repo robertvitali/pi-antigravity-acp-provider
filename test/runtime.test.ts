@@ -43,7 +43,8 @@ function budgetHarness(options: {
 	let count = 0;
 	const session = { sessionId: "fake-session", modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] }, models: { currentModelId: model.id, availableModels: [] } };
 	const process = { alive: true, exited: new Promise(() => {}) };
-	const prompt = vi.fn(async (_params: { prompt: any[] }) => { options.onPrompt?.(emit, ++count); return { stopReason: "end_turn" }; });
+	// Like the real connection, reports the dispatch before the agent can answer it.
+	const prompt = vi.fn(async (_params: { prompt: any[] }, _signal?: AbortSignal, onDispatch?: () => void) => { onDispatch?.(); options.onPrompt?.(emit, ++count); return { stopReason: "end_turn" }; });
 	const restore = vi.fn(async () => { options.onRestore?.(emit); return session; });
 	const runtime = new AntigravityRuntime((params) => {
 		emit = (notification) => { void params.handlers!.onUpdate!(notification); };
@@ -148,7 +149,12 @@ describe("AntigravityRuntime", () => {
 	it.each(["ambiguous", "new report"])("keeps accounting on rejection with %s", async (kind) => {
 		const h = budgetHarness({ onPrompt: (emit, count) => {
 			if (count !== 1) return;
-			if (kind === "new report") { emit(budgetUsage(150_000, 100_000)); throw RequestError.invalidParams(); }
+			if (kind === "new report") {
+				// The retry fits the report alone; only the thinking received after it makes the retry too large.
+				emit(budgetUsage(150_000, 50_000));
+				emit({ sessionId: "fake-session", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "x".repeat(25_000) } } });
+				throw RequestError.invalidParams();
+			}
 			throw new Error("invalid params");
 		} });
 		try {
@@ -212,6 +218,104 @@ describe("AntigravityRuntime", () => {
 			expect((await budgetTurn(h, [...opening, reply, budgetText("y".repeat(100_000), 2)])).errorMessage).toBeUndefined();
 			expect(h.prompt).toHaveBeenCalledTimes(2);
 		} finally { await h.runtime.close(); }
+	});
+	it("retains a prior image under the text estimate cap on a silent restore", async () => {
+		const store = memoryBudgetStore(), first = budgetHarness({ store }), restored = budgetHarness({ store });
+		try {
+			const opening: Message = { role: "user", content: [{ type: "text", text: "x".repeat(15_000) }, { type: "image", mimeType: "image/png", data: "aGVsbG8=" }], timestamp: 1 };
+			const reply = await budgetTurn(first, [opening], smallBudgetModel);
+			expect(reply.errorMessage).toBeUndefined();
+			await first.runtime.close();
+			expect((await budgetTurn(restored, [opening, reply, budgetImage(2)], smallBudgetModel)).errorMessage).toMatch(/budget/u);
+			expect(restored.prompt).not.toHaveBeenCalled();
+			// The headroom still lets a small request through.
+			expect((await budgetTurn(restored, [opening, reply, budgetText("ok", 2)], smallBudgetModel)).errorMessage).toBeUndefined();
+			expect(restored.prompt).toHaveBeenCalledTimes(1);
+		} finally { await first.runtime.close(); await restored.runtime.close(); }
+	});
+	it("lets an idle report supersede the estimate of a restored session not yet prompted", async () => {
+		const store = memoryBudgetStore(), first = budgetHarness({ store }), restored = budgetHarness({ store });
+		try {
+			const opening = budgetText("p".repeat(170_000)), reply = await budgetTurn(first, [opening]);
+			await first.runtime.close();
+			const messages = [opening, reply, budgetText("b".repeat(100_000), 2)];
+			const lost = restored.runtime.stream(budgetModel, { messages }, { sessionId: "pi-test", ownedAssertLive: () => { if (restored.restore.mock.calls.length > 0) throw new Error("caller gone"); } });
+			for await (const event of lost.stream) { void event; }
+			expect(lost.message.errorMessage).toContain("caller gone");
+			expect(restored.prompt).not.toHaveBeenCalled();
+			restored.emit(budgetUsage(150_000, 1_000));
+			expect((await budgetTurn(restored, messages)).errorMessage).toBeUndefined();
+			expect(restored.restore).toHaveBeenCalledTimes(1);
+			expect(restored.prompt).toHaveBeenCalledTimes(1);
+		} finally { await first.runtime.close(); await restored.runtime.close(); }
+	});
+	it("charges a prompt when its frame is written, not when it is queued behind another", async () => {
+		let entered!: () => void, invoked!: () => void, release!: () => void;
+		const held = new Promise<void>((resolve) => { entered = resolve; });
+		const queued = new Promise<void>((resolve) => { invoked = resolve; });
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		let connection!: AntigravityAcpConnection, emit!: (notification: any) => void;
+		let written = 0, holding = false;
+		const runtime = new AntigravityRuntime((options) => {
+			emit = (notification) => { void options.handlers!.onUpdate!(notification); };
+			connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent, "report-bytes"] });
+			// The real SDK write queue, with the frame ahead of the prompt held at the process pipe.
+			const output = connection.process.output, getWriter = output.getWriter.bind(output), send = connection.prompt.bind(connection);
+			vi.spyOn(output, "getWriter").mockImplementation(() => {
+				const writer = getWriter(), write = writer.write.bind(writer);
+				vi.spyOn(writer, "write").mockImplementation(async (bytes) => {
+					const { method } = JSON.parse(Buffer.from(bytes!).toString());
+					if (method === "session/cancel") { entered(); await gate; }
+					if (method === "session/prompt") written += 1;
+					return write(bytes);
+				});
+				return writer;
+			});
+			vi.spyOn(connection, "prompt").mockImplementation((...args) => { const pending = send(...args); if (holding) invoked(); return pending; });
+			return connection;
+		});
+		const turn = (messages: Message[]) => budgetTurn({ runtime } as ReturnType<typeof budgetHarness>, messages, { ...model, maxTokens: 65_536 });
+		try {
+			const first = budgetText("hi"), reply = await turn([first]);
+			expect(reply.errorMessage).toBeUndefined();
+			holding = true;
+			const ahead = connection.cancel("fake-session");
+			await held;
+			const large = budgetText("x".repeat(170_000), 2), pending = turn([first, reply, large]);
+			await queued;
+			expect(written).toBe(1);
+			emit(budgetUsage(1_000_000, 792_656));
+			release();
+			await ahead;
+			const second = await pending;
+			expect(second.content).toEqual([{ type: "text", text: "Bytes: 170000" }]);
+			expect((await turn([first, reply, large, second, budgetText("y".repeat(100_000), 3)])).errorMessage).toMatch(/budget/u);
+			expect(written).toBe(2);
+		} finally { release(); await runtime.close(); }
+	});
+	it("charges a prompt after the connection's identity check, not before it", async () => {
+		let entered!: () => void, release!: () => void;
+		const waiting = new Promise<void>((resolve) => { entered = resolve; });
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		let emit!: (notification: any) => void, sending = false;
+		const runtime = new AntigravityRuntime((options) => {
+			emit = (notification) => { void options.handlers!.onUpdate!(notification); };
+			const connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent, "report-bytes"], expectedIdentity: { name: "fake-gemini", version: "1.0.0" } });
+			const initialize = connection.initialize.bind(connection), send = connection.prompt.bind(connection);
+			vi.spyOn(connection, "initialize").mockImplementation(async (signal) => { if (sending) { entered(); await gate; } return initialize(signal); });
+			vi.spyOn(connection, "prompt").mockImplementation((...args) => { sending = true; return send(...args).finally(() => { sending = false; }); });
+			return connection;
+		});
+		const turn = (messages: Message[]) => budgetTurn({ runtime } as ReturnType<typeof budgetHarness>, messages);
+		try {
+			const opening = budgetText("x".repeat(170_000)), first = turn([opening]);
+			await waiting;
+			emit(budgetUsage(150_000, 1_000));
+			release();
+			const reply = await first;
+			expect(reply.content).toEqual([{ type: "text", text: "Bytes: 170000" }]);
+			expect((await turn([opening, reply, budgetText("y".repeat(100_000), 2)])).errorMessage).toMatch(/budget/u);
+		} finally { release(); await runtime.close(); }
 	});
 	it.each([false, true])("reports bounded omission notices without tool text (supported tool: %s)", async (supported) => {
 		let servers: unknown;

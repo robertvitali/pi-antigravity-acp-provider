@@ -139,7 +139,8 @@ export interface ResidentEstimate {
  * ACP transcript: history was truncated to fit each earlier request, so what the session received is
  * capped at one request's allowance per request it ran, and the whole at the room the window had. The
  * session's own replies (text, tool-call arguments, thinking) are what it produced and are added on top.
- * Images count only for the user message each request carried (history renders them as a marker).
+ * Images count only for the user message each request carried (history renders them as a marker), and
+ * are reserved before the text, so the cap trims the approximate text rather than dropping an image.
  * `seen` is what the session has seen, up to and including its last reply; `instructionBytes` are the
  * Pi instructions and tool guide; `empty` is the budget of a session holding nothing.
  */
@@ -152,17 +153,13 @@ export function restoredResident(input: {
 	// An estimate never fills the window: a small first prompt must still reach the session, so that its
 	// usage report can replace the estimate.
 	const roomTokens = Math.max(0, windowRoomTokens(input.empty, 0) - RESTORED_HEADROOM_TOKENS);
-	const roomBytes = roomTokens * FALLBACK_BYTES_PER_TOKEN;
 	const perRequest = Math.min(count(input.empty.transportBytes, MAX_PROMPT_TEXT_BYTES), MAX_PROMPT_TEXT_BYTES);
 	const own = (message: Message | undefined): boolean => message?.role === "assistant" && message.provider === input.provider;
 	const replies = input.seen.filter(own);
 	// One request per reply, plus the last one when its reply is not among the messages seen.
 	const requests = replies.length + (own(input.seen.at(-1)) ? 0 : 1);
 	const received = messagesTextBytes(input.seen.filter((message) => !own(message))) + input.instructionBytes;
-	const bytes = Math.min(
-		Math.min(received, requests * perRequest) + messagesTextBytes(replies, input.provider),
-		roomBytes,
-	);
+	const text = Math.min(received, requests * perRequest) + messagesTextBytes(replies, input.provider);
 	// The user message that was the latest at each request is the one whose images were sent.
 	const requested = new Set<number>();
 	let latestUser = -1;
@@ -179,7 +176,8 @@ export function restoredResident(input: {
 			for (const block of message.content) if (block.type === "image") images += 1;
 		}
 	}
-	return { bytes, images: Math.max(0, Math.min(images, Math.floor((roomTokens - estimateTokens(bytes)) / IMAGE_TOKEN_ESTIMATE))) };
+	const charged = Math.min(images, Math.floor(roomTokens / IMAGE_TOKEN_ESTIMATE));
+	return { bytes: Math.min(text, (roomTokens - charged * IMAGE_TOKEN_ESTIMATE) * FALLBACK_BYTES_PER_TOKEN), images: charged };
 }
 
 /**

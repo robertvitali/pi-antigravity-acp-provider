@@ -586,14 +586,18 @@ export class AntigravityRuntime {
 			};
 			options.signal?.addEventListener("abort", onAbort, { once: true });
 			options.ownedAssertLive?.();
-			// Charged after the last local guard: only a request that is really dispatched can enter context.
-			charge = { bytes: promptTextBytes(parts.prompt), images: promptImageCount(parts.prompt), revision: binding.usageRevision };
-			binding.unreportedBytes += charge.bytes;
-			binding.unreportedImages += charge.images;
-			const response = await binding.connection.prompt({
-				sessionId: binding.session.sessionId,
-				prompt: parts.prompt,
-			});
+			// Charged as the frame is handed to the agent, past every local guard: a report received while the
+			// request still waits to be written does not cover it, and one never written never enters context.
+			const sent = { bytes: promptTextBytes(parts.prompt), images: promptImageCount(parts.prompt) };
+			const response = await binding.connection.prompt(
+				{ sessionId: binding.session.sessionId, prompt: parts.prompt },
+				undefined,
+				() => {
+					charge = { ...sent, revision: owner.usageRevision };
+					owner.unreportedBytes += sent.bytes;
+					owner.unreportedImages += sent.images;
+				},
+			);
 			acpPromptEnded = true;
 			if (started.cancelReason !== undefined) throw abortError();
 			const activeWriter = started.writer;
@@ -1090,6 +1094,8 @@ export class AntigravityRuntime {
 			binding.unreportedBytes = 0;
 			binding.unreportedImages = 0;
 			binding.usageRevision += 1;
+			// The report covers a restored history too, so the estimate must not be added on top of it.
+			binding.residentEstimated = true;
 			return;
 		}
 		const prompt = binding.prompt;

@@ -67,6 +67,8 @@ export class AntigravityAcpConnection {
 	private readonly expectedIdentity?: AntigravityExpectedIdentity;
 	private readonly onVersionDrift?: (reportedVersion: string) => void;
 	private driftReported = false;
+	/** Keyed by the request object itself, which the SDK hands to the transport unchanged. */
+	private readonly promptDispatch = new WeakMap<object, () => void>();
 
 	constructor(options: AntigravityConnectionOptions) {
 		// Validate before spawning: an absent or empty expected value must never
@@ -110,6 +112,7 @@ export class AntigravityAcpConnection {
 			beforeWrite: message => {
 				try { assertOwnedDispatch(message); }
 				catch (error) { void this.process.close(); throw error; }
+				if ("method" in message && message.method === "session/prompt") this.promptDispatch.get(message.params as object)?.();
 			},
 			onCompatibilityNoise: () => this.process.recordCompatibilityNoise(),
 			onProtocolError: (error) => {
@@ -274,7 +277,8 @@ export class AntigravityAcpConnection {
 		);
 	}
 
-	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
+	/** `onDispatch` runs synchronously just before the request's frame is handed to the agent, and never if it is not. */
+	async prompt(request: PromptRequest, signal?: AbortSignal, onDispatch?: () => void): Promise<PromptResponse> {
 		if (signal?.aborted) throw abortError();
 		// With an expected identity, a caller holding a session ID from elsewhere
 		// must not reach an unchecked process. The abort re-check must stay inline,
@@ -285,6 +289,7 @@ export class AntigravityAcpConnection {
 			await this.initialize(signal);
 			if (signal?.aborted) throw abortError();
 		}
+		if (onDispatch) this.promptDispatch.set(request, onDispatch);
 		const pending = this.connection.prompt(request);
 		if (!signal) return this.withDeadline(pending, PROMPT_TIMEOUT_MS, "session/prompt");
 
