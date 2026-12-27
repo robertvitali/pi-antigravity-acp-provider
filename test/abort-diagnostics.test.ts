@@ -180,12 +180,13 @@ describe("abort cause", () => {
 	it("keeps only protocol values of the ACP stop reason", async () => {
 		const h = harness();
 		try {
-			const controller = new AbortController();
-			h.cancel.mockImplementation(async () => { h.finish("PRIVATE-STOP-REASON"); });
-			const writer = h.runtime.stream(model, opening, { sessionId: "pi-test", signal: controller.signal });
+			// Read once for the raw value and once to classify, as before; only the first is reported.
+			let reads = 0;
+			const writer = h.runtime.stream(model, opening, { sessionId: "pi-test" });
 			await h.dispatched();
-			controller.abort();
-			expectAbort(await drain(writer), { cause: "caller-signal", acpStopReason: "unread" });
+			h.respond({ get stopReason() { return ++reads === 1 ? "PRIVATE-STOP-REASON" : "cancelled"; } });
+			expectAbort(await drain(writer), { cause: "provider-cancelled", acpStopReason: "other" });
+			expect(reads).toBe(2);
 		} finally { await h.runtime.close(); }
 	});
 });
@@ -625,7 +626,8 @@ describe("abort cause from what the runtime already knows", () => {
 		} finally { await h.runtime.close(); }
 	});
 
-	it("records a signal that fires while the model is being changed", async () => {
+	// The signal is not read when a model change fails, so its abort is never guessed to be the caller's.
+	it.each(["fired", "live", "none"] as const)("does not guess a caller signal for an abort during a model change: signal %s", async (kind) => {
 		const h = harness();
 		try {
 			const controller = new AbortController();
@@ -633,10 +635,10 @@ describe("abort cause from what the runtime already knows", () => {
 			await h.dispatched();
 			h.finish("end_turn");
 			const answer = await drain(first);
-			(await h.binding()).connection.setModel = async () => { controller.abort(); throw abortError(); };
+			(await h.binding()).connection.setModel = async () => { if (kind === "fired") controller.abort(); throw abortError(); };
 			const context: Context = { tools, messages: [...opening.messages, answer, { role: "user", content: "again", timestamp: 3 }] };
-			const message = await drain(h.runtime.stream({ ...model, id: "gemini-other" }, context, { sessionId: "pi-test", signal: controller.signal }));
-			expectAbort(message, { cause: "caller-signal" });
+			const message = await drain(h.runtime.stream({ ...model, id: "gemini-other" }, context, { sessionId: "pi-test", ...(kind === "none" ? {} : { signal: controller.signal }) }));
+			expectAbort(message, { cause: "other" });
 		} finally { await h.runtime.close(); }
 	});
 
@@ -728,7 +730,7 @@ describe("abort diagnostics leave the ACP reply and a failed snapshot alone", ()
 		} finally { await h.runtime.close(); }
 	});
 
-	it("records a refused permission reply during a model change, not a caller signal that was never given", async () => {
+	it.each([false, true])("records a refused permission reply during a model change, not a caller signal (live signal given: %s)", async (withSignal) => {
 		const h = harness();
 		let inbound!: ReadableStreamDefaultController<Uint8Array>;
 		let modelSent = false;
@@ -740,7 +742,7 @@ describe("abort diagnostics leave the ACP reply and a failed snapshot alone", ()
 			},
 		});
 		try {
-			const options = { sessionId: "pi-test", ownedAssertLive: () => {} };
+			const options = { sessionId: "pi-test", ownedAssertLive: () => {}, ...(withSignal ? { signal: new AbortController().signal } : {}) };
 			const first = h.runtime.stream(model, opening, options);
 			await h.dispatched();
 			h.finish("end_turn");
@@ -748,7 +750,7 @@ describe("abort diagnostics leave the ACP reply and a failed snapshot alone", ()
 			const binding = await h.binding();
 			const client = new ClientSideConnection(() => ({ requestPermission: async (permission) => (h.runtime as any).requestPermission(binding, permission), sessionUpdate: async () => {} }), transport);
 			binding.connection.setModel = (sessionId: string, modelId: string, signal?: AbortSignal) => {
-				expect(signal).toBeUndefined();
+				expect(signal === undefined).toBe(!withSignal);
 				return client.unstable_setSessionModel({ sessionId, modelId });
 			};
 			const context: Context = { tools, messages: [...opening.messages, answer, { role: "user", content: "again", timestamp: 3 }] };
@@ -760,5 +762,33 @@ describe("abort diagnostics leave the ACP reply and a failed snapshot alone", ()
 			expect(replyRefused).toBe(true);
 			expectAbort(message, { cause: "binding-mismatch" });
 		} finally { inbound.close(); await h.runtime.close(); }
+	});
+
+	it("does not report unread when the reply's own accessor aborts", async () => {
+		const h = harness();
+		try {
+			const writer = h.runtime.stream(model, opening, { sessionId: "temp" });
+			await h.dispatched();
+			h.respond({ get stopReason(): string { throw abortError(); } });
+			expectAbort(await drain(writer), { cause: "other" });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("still cancels and closes when the snapshot cannot be computed", async () => {
+		const h = harness();
+		try {
+			const controller = new AbortController();
+			const turn = await toolTurn(h);
+			const writer = turn.resume(controller.signal);
+			await turn.request;
+			const round = vi.spyOn(Math, "round").mockImplementationOnce(() => { throw new Error("no rounding"); });
+			controller.abort();
+			round.mockRestore();
+			const message = await drain(writer);
+			expect(message.stopReason).toBe("aborted");
+			expect(message.errorMessage).toBe(MESSAGE);
+			expect(h.cancel).toHaveBeenCalledTimes(1);
+			expect(message.diagnostics).toBeUndefined();
+		} finally { await h.runtime.close(); }
 	});
 });

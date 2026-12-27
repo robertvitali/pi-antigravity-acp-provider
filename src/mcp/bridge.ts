@@ -297,7 +297,11 @@ export class PiMcpBridge {
 			} finally { await reader.cancel().catch(() => {}); }
 			response.end();
 		} finally {
-			const failure: DeliveryFailure = response.destroyed || abandoned.signal.aborted ? "request-closed" : "not-written";
+			// Diagnostic only: read nothing when no delivery is pending, and never throw ahead of the callbacks and closes.
+			let failure: DeliveryFailure = "not-written";
+			if (deliveries.size > 0) {
+				try { if (response.destroyed || abandoned.signal.aborted) failure = "request-closed"; } catch { /* keep the default */ }
+			}
 			for (const guard of deliveries.values()) guard.undelivered?.(failure);
 			await transport.close();
 			await protocol.close();

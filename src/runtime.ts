@@ -537,20 +537,17 @@ export class AntigravityRuntime {
 		let settle: (() => void) | undefined;
 		let acpPromptEnded = false;
 		let acpStopReason: string | undefined;
-		let changingModel = false;
-		let modelSignal: AbortSignal | undefined;
+		let discardedUnread = false;
 		let onAbort: (() => void) | undefined;
 		try {
 			if (binding.modelId !== acpModelId) {
 				assertLive();
-				changingModel = true;
 				binding.modelChange = call;
 				try {
-					await binding.connection.setModel(binding.session.sessionId, acpModelId, (modelSignal = options.signal));
+					await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
 				} finally {
 					binding.modelChange = undefined;
 				}
-				changingModel = false;
 				binding.modelId = acpModelId;
 				// The reported window belonged to the previous model. Keep its resident usage, as
 				// estimated bytes, and use the new model's window until the next valid report.
@@ -653,7 +650,10 @@ export class AntigravityRuntime {
 				},
 			);
 			acpPromptEnded = true;
-			if (started.cancelReason !== undefined) throw abortError();
+			if (started.cancelReason !== undefined) {
+				discardedUnread = true;
+				throw abortError();
+			}
 			const activeWriter = started.writer;
 			const usage = usageFromPrompt(response);
 			activeWriter.message.usage = usage;
@@ -686,10 +686,10 @@ export class AntigravityRuntime {
 			}
 			const failed = prompt?.writer ?? writer;
 			const aborted = isAbort(failure);
-			// No listener yet during a model change; unless the dispatch guard refused that write, only
-			// the signal it was given aborts it.
-			const signalled = changingModel && modelSignal !== undefined && !call.refused;
-			failed.fail(failure, aborted, aborted ? abortDiagnostics(call, signalled, prompt?.delivery, acpStopReason, acpPromptEnded) : undefined);
+			// The signal is not read here. An abort during a model change, before the listener exists,
+			// reports a recorded refusal (dispatch guard or permission reply) or `other`: a stale
+			// connection error can reject that request while the caller's signal is still live.
+			failed.fail(failure, aborted, aborted ? abortDiagnostics(call, false, prompt?.delivery, acpStopReason, discardedUnread) : undefined);
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
 		} finally {
@@ -1490,12 +1490,16 @@ function clock(): number {
 	}
 }
 
-/** Null only if the duration could not be measured. */
+/** Null only if the snapshot could not be taken. Never throws into the flow that takes it. */
 function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnostics, "toolResultDelivery"> | null {
-	if (!delivery) return {};
-	const { sentAt, ...fields } = delivery;
-	const msSinceSent = Math.round(clock() - sentAt);
-	return Number.isFinite(msSinceSent) ? { toolResultDelivery: { ...fields, msSinceSent } } : null;
+	try {
+		if (!delivery) return {};
+		const { sentAt, ...fields } = delivery;
+		const msSinceSent = Math.round(clock() - sentAt);
+		return Number.isFinite(msSinceSent) ? { toolResultDelivery: { ...fields, msSinceSent } } : null;
+	} catch {
+		return null;
+	}
 }
 
 /**
