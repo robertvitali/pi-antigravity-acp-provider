@@ -57,7 +57,7 @@ function harness(tuning: AntigravityRuntimeTuning = {}) {
 	}) as unknown as AntigravityAcpConnection, "default", undefined, tuning);
 	const binding = async () => (await [...(runtime as any).bindings.values()][0]) as any;
 	const dispatched = () => vi.waitFor(() => expect(prompt).toHaveBeenCalled());
-	return { runtime, prompt, cancel, binding, dispatched, finish: (stopReason: string) => finish({ stopReason }), fail: (error: unknown) => fail(error) };
+	return { runtime, prompt, cancel, binding, dispatched, finish: (stopReason: string) => finish({ stopReason }), fail: (error: unknown) => fail(error), respond: (value: unknown) => finish(value as { stopReason: string }) };
 }
 
 /** An HTTP response for the bridge. `write` decides how each frame is acknowledged. */
@@ -143,7 +143,7 @@ describe("abort cause", () => {
 			await h.dispatched();
 			controller.abort();
 			const message = await drain(writer);
-			expectAbort(message, { cause: "caller-signal", acpStopReason: "cancelled" });
+			expectAbort(message, { cause: "caller-signal", acpStopReason: "unread" });
 			expect(message.rawStopReason).toBeUndefined();
 		} finally { await h.runtime.close(); }
 	});
@@ -172,7 +172,7 @@ describe("abort cause", () => {
 			const writer = h.runtime.stream(model, opening, { sessionId: "pi-test", ownedAssertLive: () => {} });
 			await h.dispatched();
 			const request = mcpCall((await h.binding()).bridge);
-			expectAbort(await drain(writer), { cause: "deadline", acpStopReason: "cancelled" });
+			expectAbort(await drain(writer), { cause: "deadline", acpStopReason: "unread" });
 			await request;
 		} finally { await h.runtime.close(); }
 	});
@@ -185,7 +185,7 @@ describe("abort cause", () => {
 			const writer = h.runtime.stream(model, opening, { sessionId: "pi-test", signal: controller.signal });
 			await h.dispatched();
 			controller.abort();
-			expectAbort(await drain(writer), { cause: "caller-signal", acpStopReason: "other" });
+			expectAbort(await drain(writer), { cause: "caller-signal", acpStopReason: "unread" });
 		} finally { await h.runtime.close(); }
 	});
 });
@@ -196,7 +196,7 @@ describe("abort cause around a Pi tool result", () => {
 		try {
 			const turn = await toolTurn(h, { ownedAssertLive: () => {} }, httpResponse((done) => done(new Error("PRIVATE-WRITE-ERROR"))));
 			const message = await drain(turn.resume());
-			expectAbort(message, { cause: "tool-result-delivery-failed", acpStopReason: "cancelled", toolResultDelivery: delivery("failed", { failure: "not-written" }) });
+			expectAbort(message, { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "not-written" }) });
 			expect(JSON.stringify(message.diagnostics)).not.toMatch(/PRIVATE|pi-test|echo|127\.0\.0\.1/u);
 			await turn.request;
 		} finally { await h.runtime.close(); }
@@ -207,7 +207,7 @@ describe("abort cause around a Pi tool result", () => {
 		try {
 			const turn = await toolTurn(h);
 			turn.response.destroy();
-			expectAbort(await drain(turn.resume()), { cause: "tool-result-delivery-failed", acpStopReason: "cancelled", toolResultDelivery: delivery("failed", { failure: "request-closed" }) });
+			expectAbort(await drain(turn.resume()), { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "request-closed" }) });
 			await turn.request;
 		} finally { await h.runtime.close(); }
 	});
@@ -220,7 +220,7 @@ describe("abort cause around a Pi tool result", () => {
 			turn.onResult(() => { expired = true; });
 			expectAbort(await drain(turn.resume()), {
 				cause: "tool-result-delivery-failed",
-				acpStopReason: "cancelled",
+				acpStopReason: "unread",
 				toolResultDelivery: delivery("failed", { failure: "guard-rejected", rejectedBy: "liveness-lost" }),
 			});
 			await turn.request;
@@ -239,7 +239,7 @@ describe("abort cause around a Pi tool result", () => {
 			await turn.request;
 			h.finish("cancelled");
 			const message = await drain(writer);
-			expectAbort(message, { cause: "caller-signal", acpStopReason: "cancelled", toolResultDelivery: delivery("pending") });
+			expectAbort(message, { cause: "caller-signal", acpStopReason: "unread", toolResultDelivery: delivery("pending") });
 		} finally { await h.runtime.close(); }
 	});
 
@@ -253,7 +253,7 @@ describe("abort cause around a Pi tool result", () => {
 			await vi.waitFor(() => expect(h.cancel).toHaveBeenCalled());
 			controller.abort();
 			h.finish("end_turn");
-			expectAbort(await drain(writer), { cause: "tool-result-delivery-failed", acpStopReason: "end_turn", toolResultDelivery: delivery("failed", { failure: "not-written" }) });
+			expectAbort(await drain(writer), { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "not-written" }) });
 			await turn.request;
 		} finally { await h.runtime.close(); }
 	});
@@ -473,7 +473,7 @@ describe("abort cause on the remaining paths", () => {
 			const writer = h.runtime.stream(model, opening, { sessionId: "pi-test", ownedAssertLive: () => {} });
 			await h.dispatched();
 			await h.runtime.close();
-			expectAbort(await drain(writer), { cause: "provider-shutdown", acpStopReason: "cancelled" });
+			expectAbort(await drain(writer), { cause: "provider-shutdown", acpStopReason: "unread" });
 		} finally { await h.runtime.close(); }
 	});
 
@@ -672,5 +672,93 @@ describe("abort cause from what the runtime already knows", () => {
 			expect(message.errorMessage).toBe(MESSAGE);
 			expect(message.diagnostics).toBeUndefined();
 		} finally { await h.runtime.close(); }
+	});
+});
+
+describe("abort diagnostics leave the ACP reply and a failed snapshot alone", () => {
+	it("does not read a reply discarded after a local cancellation", async () => {
+		const h = harness();
+		try {
+			const controller = new AbortController();
+			const stopReason = vi.fn(() => { throw new Error("discarded reply was inspected"); });
+			h.cancel.mockImplementation(async () => {});
+			const writer = h.runtime.stream(model, opening, { sessionId: "temp", signal: controller.signal });
+			await h.dispatched();
+			controller.abort();
+			h.respond({ get stopReason() { return stopReason(); } });
+			expectAbort(await drain(writer), { cause: "caller-signal", acpStopReason: "unread" });
+			expect(stopReason).not.toHaveBeenCalled();
+		} finally { await h.runtime.close(); }
+	});
+
+	it("reads a successful reply's stop reason no more often than before", async () => {
+		const h = harness();
+		try {
+			let reads = 0;
+			const writer = h.runtime.stream(model, opening, { sessionId: "temp" });
+			await h.dispatched();
+			h.respond({ get stopReason() {
+				if (++reads > 2) throw new Error("unexpected extra stopReason read");
+				return "end_turn";
+			} });
+			const message = await drain(writer);
+			expect({ stop: message.stopReason, error: message.errorMessage, reads }).toEqual({ stop: "stop", error: undefined, reads: 2 });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("drops the entry when the snapshot at cancellation could not be taken", async () => {
+		const h = harness();
+		try {
+			const controller = new AbortController();
+			const turn = await toolTurn(h);
+			h.cancel.mockImplementation(async () => {});
+			turn.onResult(() => {
+				const realNow = performance.now.bind(performance);
+				vi.spyOn(performance, "now").mockImplementation(realNow).mockImplementationOnce(() => { throw new Error("no clock"); });
+				controller.abort();
+			});
+			const writer = turn.resume(controller.signal);
+			await turn.request;
+			h.finish("cancelled");
+			const message = await drain(writer);
+			expect(message.stopReason).toBe("aborted");
+			expect(message.errorMessage).toBe(MESSAGE);
+			expect(h.cancel).toHaveBeenCalledTimes(1);
+			expect(message.diagnostics).toBeUndefined();
+		} finally { await h.runtime.close(); }
+	});
+
+	it("records a refused permission reply during a model change, not a caller signal that was never given", async () => {
+		const h = harness();
+		let inbound!: ReadableStreamDefaultController<Uint8Array>;
+		let modelSent = false;
+		let replyRefused = false;
+		const transport = boundedNdjsonStream(new WritableStream<Uint8Array>(), new ReadableStream<Uint8Array>({ start(c) { inbound = c; } }), {
+			beforeWrite(message) {
+				if ("method" in message && message.method === "session/set_model") modelSent = true;
+				try { assertOwnedDispatch(message); } catch (error) { replyRefused = true; throw error; }
+			},
+		});
+		try {
+			const options = { sessionId: "pi-test", ownedAssertLive: () => {} };
+			const first = h.runtime.stream(model, opening, options);
+			await h.dispatched();
+			h.finish("end_turn");
+			const answer = await drain(first);
+			const binding = await h.binding();
+			const client = new ClientSideConnection(() => ({ requestPermission: async (permission) => (h.runtime as any).requestPermission(binding, permission), sessionUpdate: async () => {} }), transport);
+			binding.connection.setModel = (sessionId: string, modelId: string, signal?: AbortSignal) => {
+				expect(signal).toBeUndefined();
+				return client.unstable_setSessionModel({ sessionId, modelId });
+			};
+			const context: Context = { tools, messages: [...opening.messages, answer, { role: "user", content: "again", timestamp: 3 }] };
+			const writer = h.runtime.stream({ ...model, id: "gemini-other" }, context, options);
+			await vi.waitFor(() => expect(modelSent).toBe(true));
+			const params = { sessionId: binding.session.sessionId, toolCall: { toolCallId: "native" }, options: [{ optionId: "once", name: "Once", kind: "allow_once" }] };
+			inbound.enqueue(new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", method: "session/request_permission", id: 42, params }) + "\n"));
+			const message = await drain(writer);
+			expect(replyRefused).toBe(true);
+			expectAbort(message, { cause: "binding-mismatch" });
+		} finally { inbound.close(); await h.runtime.close(); }
 	});
 });

@@ -27,8 +27,8 @@ export type DeliveryFailure = "request-closed" | "guard-rejected" | "not-written
 /** Diagnostic record of an abort: enums and a duration only, never content or identifiers. */
 export interface AbortDiagnostics {
 	cause: AbortCause;
-	/** Present once the ACP prompt has been answered. */
-	acpStopReason?: "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "other";
+	/** Present once the ACP prompt has been answered. `unread`: the reply came after a local cancellation and was discarded unread. */
+	acpStopReason?: "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "other" | "unread";
 	/** The prompt's last Pi tool result, as it stood when a cancellation was decided, otherwise at the report. */
 	toolResultDelivery?: {
 		/** `untracked`: handed to the bridge by a prompt without an ownership guard, which reports no outcome. */

@@ -129,8 +129,8 @@ interface ActivePrompt {
  */
 interface AbortRecord {
 	cause?: AbortCause;
-	/** A cancellation's own snapshot, possibly empty. Without one, the report takes it. */
-	delivery?: Pick<AbortDiagnostics, "toolResultDelivery">;
+	/** A cancellation's own snapshot, possibly empty; null if it could not be taken. Without one, the report takes it. */
+	delivery?: Pick<AbortDiagnostics, "toolResultDelivery"> | null;
 	/** Set once the prompt's abort listener is installed: a signal that fires from then on records itself. */
 	listening?: boolean;
 	/** A refusal met before that. It yields to a signal that the report finds fired. */
@@ -155,6 +155,8 @@ interface Binding {
 	queuedTurns: Set<() => boolean>;
 	/** The running ACP prompt; undefined while idle. */
 	prompt: ActivePrompt | undefined;
+	/** The call changing the session's model between prompts, so a refusal then is recorded on it. */
+	modelChange?: AbortRecord | undefined;
 	permission: PendingPermission | undefined;
 	bridge: PiMcpBridge | undefined;
 	toolFingerprint: string;
@@ -536,12 +538,18 @@ export class AntigravityRuntime {
 		let acpPromptEnded = false;
 		let acpStopReason: string | undefined;
 		let changingModel = false;
+		let modelSignal: AbortSignal | undefined;
 		let onAbort: (() => void) | undefined;
 		try {
 			if (binding.modelId !== acpModelId) {
 				assertLive();
 				changingModel = true;
-				await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
+				binding.modelChange = call;
+				try {
+					await binding.connection.setModel(binding.session.sessionId, acpModelId, (modelSignal = options.signal));
+				} finally {
+					binding.modelChange = undefined;
+				}
 				changingModel = false;
 				binding.modelId = acpModelId;
 				// The reported window belonged to the previous model. Keep its resident usage, as
@@ -645,13 +653,12 @@ export class AntigravityRuntime {
 				},
 			);
 			acpPromptEnded = true;
-			acpStopReason = response?.stopReason;
 			if (started.cancelReason !== undefined) throw abortError();
 			const activeWriter = started.writer;
 			const usage = usageFromPrompt(response);
 			activeWriter.message.usage = usage;
 			this.metrics.record(response, usage);
-			activeWriter.message.rawStopReason = response.stopReason;
+			activeWriter.message.rawStopReason = acpStopReason = response.stopReason;
 			binding.messageCount = started.contextCount || parts.messageCount;
 			binding.historyFingerprint = started.contextFingerprint;
 			binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
@@ -681,8 +688,8 @@ export class AntigravityRuntime {
 			const aborted = isAbort(failure);
 			// No listener yet during a model change; unless the dispatch guard refused that write, only
 			// the signal it was given aborts it.
-			const signalled = changingModel && !call.refused;
-			failed.fail(failure, aborted, aborted ? abortDiagnostics(call, signalled, prompt?.delivery, acpStopReason) : undefined);
+			const signalled = changingModel && modelSignal !== undefined && !call.refused;
+			failed.fail(failure, aborted, aborted ? abortDiagnostics(call, signalled, prompt?.delivery, acpStopReason, acpPromptEnded) : undefined);
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
 		} finally {
@@ -1155,6 +1162,7 @@ export class AntigravityRuntime {
 	private permissionGuard(binding: Binding | undefined): (() => void) | undefined {
 		return this.receiptGuard(binding, (cause) => {
 			if (binding?.prompt) decideAbort(binding.prompt.abort, cause);
+			if (binding?.modelChange) decideAbort(binding.modelChange, cause);
 		});
 	}
 
@@ -1455,7 +1463,7 @@ async function raceAuthentication<T>(
 function decideAbort(record: AbortRecord, cause: AbortCause, delivery?: AbortRecord["delivery"]): void {
 	if (record.cause !== undefined) return;
 	record.cause = cause;
-	if (delivery) record.delivery = delivery;
+	if (delivery !== undefined) record.delivery = delivery;
 }
 
 function refuse(record: AbortRecord, cause: NonNullable<AbortRecord["refused"]>): void {
@@ -1482,12 +1490,12 @@ function clock(): number {
 	}
 }
 
-/** Undefined only if the duration could not be measured. */
-function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnostics, "toolResultDelivery"> | undefined {
+/** Null only if the duration could not be measured. */
+function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnostics, "toolResultDelivery"> | null {
 	if (!delivery) return {};
 	const { sentAt, ...fields } = delivery;
 	const msSinceSent = Math.round(clock() - sentAt);
-	return Number.isNaN(msSinceSent) ? undefined : { toolResultDelivery: { ...fields, msSinceSent } };
+	return Number.isFinite(msSinceSent) ? { toolResultDelivery: { ...fields, msSinceSent } } : null;
 }
 
 /**
@@ -1500,17 +1508,19 @@ function abortDiagnostics(
 	signalled: boolean,
 	delivery?: ToolDelivery,
 	stopReason?: string,
+	replied = false,
 ): AbortDiagnostics | undefined {
 	try {
 		// A refused returning turn can leave the prompt waiting, so its own refusal is on its call's
 		// record; an earlier decision about that prompt still comes first.
 		const record = call.attach?.abort.cause ? call.attach.abort : call;
-		const snapshot = record.delivery ?? deliverySnapshot(delivery ?? call.attach?.delivery);
+		const snapshot = record.delivery !== undefined ? record.delivery : deliverySnapshot(delivery ?? call.attach?.delivery);
 		if (!snapshot) return undefined;
 		return {
 			cause: record.cause ?? (signalled ? "caller-signal" : (record.refused ?? "other")),
 			...snapshot,
-			...(stopReason === undefined ? {} : { acpStopReason: closedStopReason(stopReason) }),
+			// A reply the runtime discarded after its own cancellation is never read, as before.
+			...(stopReason !== undefined ? { acpStopReason: closedStopReason(stopReason) } : replied ? { acpStopReason: "unread" as const } : {}),
 		};
 	} catch {
 		return undefined;
