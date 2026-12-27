@@ -17,7 +17,13 @@ import {
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.js";
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
-import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
+import {
+	type AbortCause,
+	type AbortDiagnostics,
+	abortError,
+	AntigravityAcpError,
+	errorMessage,
+} from "./acp/errors.js";
 import { bindPermissionGuard, withOwnedDispatchGuard } from "./acp/owned-dispatch.js";
 import { AcpSessionStore } from "./acp/session-store.js";
 import {
@@ -52,6 +58,9 @@ const CANCEL_GRACE_MS = 1_500;
 const MAX_PENDING_PI_TOOLS = 32;
 const MAX_BUFFERED_ACTIVITY_CHARS = 64 * 1024;
 const MAX_BUFFERED_ACTIVITY_ENTRIES = 1_024;
+
+// Causes noted on a thrown value where a request is aborted without cancelPrompt.
+const notedAbortCauses = new WeakMap<object, AbortCause>();
 
 type AntigravityModel = Model<"antigravity-acp">;
 export type AntigravityStreamOptions = SimpleStreamOptions & { ownedAssertLive?: () => void };
@@ -108,9 +117,15 @@ interface ActivePrompt {
 	bufferedChars: number;
 	/** Set once, when the prompt enters cancelling. */
 	cancelReason: string | undefined;
+	/** Diagnostics only: set once, together with cancelReason. */
+	abort?: AbortDiagnostics;
+	/** Diagnostics only: the last Pi tool result handed to the MCP bridge. */
+	delivery?: ToolDelivery;
 	/** Resolves when the ACP prompt has ended, however it ended. */
 	settled: Promise<void>;
 }
+
+type ToolDelivery = Omit<NonNullable<AbortDiagnostics["toolResultDelivery"]>, "msSinceSent"> & { sentAt: number };
 
 interface Binding {
 	key: string;
@@ -239,8 +254,10 @@ export class AntigravityRuntime {
 			writer.fail(new AntigravityAcpError("auth", "This provider requires subscription OAuth; API keys are disabled"));
 			return writer;
 		}
-		void withOwnedDispatchGuard(options.ownedAssertLive, () => this.runQueued(model, context, options, writer)).catch((error: unknown) => {
-			writer.fail(error, options.signal?.aborted === true || isAbort(error));
+		const guarded = noteGuardFailures(options);
+		void withOwnedDispatchGuard(guarded.ownedAssertLive, () => this.runQueued(model, context, guarded, writer)).catch((error: unknown) => {
+			const aborted = options.signal?.aborted === true || isAbort(error);
+			writer.fail(error, aborted, aborted ? abortDiagnostics(undefined, error, options.signal) : undefined);
 		});
 		return writer;
 	}
@@ -406,7 +423,7 @@ export class AntigravityRuntime {
 		this.bindings.clear();
 		for (const binding of this.resolvedBindings) {
 			cancelPermission(binding);
-			if (binding.prompt?.ownedAssertLive) this.cancelPrompt(binding, binding.prompt, "Provider shut down");
+			if (binding.prompt?.ownedAssertLive) this.cancelPrompt(binding, binding.prompt, "provider-shutdown", "Provider shut down");
 			else if (binding.prompt) cancelPiTools(binding.prompt, "Provider shut down before Pi returned the tool result");
 		}
 		this.resolvedBindings.clear();
@@ -453,13 +470,20 @@ export class AntigravityRuntime {
 				binding.toolFingerprint === piToolFingerprint(tools) &&
 				options.signal?.aborted !== true
 			) {
-				this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive);
+				try {
+					this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive);
+				} catch (error) {
+					// Record here, where the prompt's delivery state is at hand; stream() cannot reach it.
+					if (isAbort(error)) writer.fail(error, true, abortDiagnostics(waiting, error, options.signal));
+					throw error;
+				}
 				await this.awaitPrompt(binding, waiting, options.signal);
 				return;
 			}
 			// A newer request, changed tools, an aborted request or a result for a call the agent
 			// was already told had timed out: the prompt cannot use this turn.
-			this.cancelPrompt(binding, waiting, "Pi continued without returning every requested tool result");
+			const cause = options.signal?.aborted ? "caller-signal" : "superseded";
+			this.cancelPrompt(binding, waiting, cause, "Pi continued without returning every requested tool result");
 		}
 
 		let release!: () => void;
@@ -497,6 +521,7 @@ export class AntigravityRuntime {
 		let charge: PromptCharge | undefined;
 		let settle: (() => void) | undefined;
 		let acpPromptEnded = false;
+		let acpStopReason: string | undefined;
 		let onAbort: (() => void) | undefined;
 		try {
 			if (binding.modelId !== acpModelId) {
@@ -582,7 +607,7 @@ export class AntigravityRuntime {
 			const owner = binding;
 			// The same listener covers every later phase of this prompt, including while detached.
 			onAbort = () => {
-				if (started.writer === writer) this.cancelPrompt(owner, started, "The Pi request was aborted");
+				if (started.writer === writer) this.cancelPrompt(owner, started, "caller-signal", "The Pi request was aborted");
 			};
 			options.signal?.addEventListener("abort", onAbort, { once: true });
 			options.ownedAssertLive?.();
@@ -599,6 +624,7 @@ export class AntigravityRuntime {
 				},
 			);
 			acpPromptEnded = true;
+			acpStopReason = response.stopReason;
 			if (started.cancelReason !== undefined) throw abortError();
 			const activeWriter = started.writer;
 			const usage = usageFromPrompt(response);
@@ -611,7 +637,7 @@ export class AntigravityRuntime {
 			this.persistBinding(binding);
 			switch (response.stopReason) {
 				case "cancelled":
-					throw abortError();
+					throw abortedBy("provider-cancelled");
 				case "max_tokens":
 				case "max_turn_requests":
 					activeWriter.done("length");
@@ -629,7 +655,10 @@ export class AntigravityRuntime {
 				binding.unreportedBytes = Math.max(0, binding.unreportedBytes - charge.bytes);
 				binding.unreportedImages = Math.max(0, binding.unreportedImages - charge.images);
 			}
-			(prompt?.writer ?? writer).fail(failure, isAbort(failure));
+			const failed = prompt?.writer ?? writer;
+			// This call's signal speaks only for its own turn, not for a later one of the same prompt.
+			const signal = failed === writer ? options.signal : undefined;
+			failed.fail(failure, isAbort(failure), isAbort(failure) ? abortDiagnostics(prompt, failure, signal, acpStopReason) : undefined);
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
 		} finally {
@@ -672,7 +701,7 @@ export class AntigravityRuntime {
 		// It cannot be the returning turn: Pi had not yet received the tool call.
 		for (const stillWaiting of binding.queuedTurns) {
 			if (stillWaiting()) {
-				this.cancelPrompt(binding, prompt, "A queued Pi turn superseded this tool turn");
+				this.cancelPrompt(binding, prompt, "superseded", "A queued Pi turn superseded this tool turn");
 				break;
 			}
 		}
@@ -689,7 +718,7 @@ export class AntigravityRuntime {
 	): void {
 		const results = returned.map(({ pending, message }) => ({ pending, result: toMcpToolResult(message) }));
 		assertLive?.();
-		if (prompt.ownedAssertLive && !assertLive) throw abortError();
+		if (prompt.ownedAssertLive && !assertLive) throw abortedBy("binding-mismatch");
 		if (assertLive) { binding.owned = true; prompt.ownedAssertLive = assertLive; }
 		this.transition(prompt, "attached");
 		prompt.writer = writer;
@@ -715,16 +744,31 @@ export class AntigravityRuntime {
 			clearTimeout(pending.timer);
 			prompt.tools.delete(pending.invocation.id);
 			pending.settled = true;
+			const delivery: ToolDelivery = { state: assertLive ? "pending" : "untracked", sentAt: performance.now() };
+			prompt.delivery = delivery;
 			if (assertLive) bindToolResultGuard(result, () => {
-				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") throw abortError();
-				assertLive();
+				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") {
+					delivery.rejectedBy = "binding-mismatch";
+					throw abortError();
+				}
+				try {
+					assertLive();
+				} catch (error) {
+					delivery.rejectedBy = "liveness-lost";
+					throw error;
+				}
 			}, () => {
+				delivery.state = "delivered";
 				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") return;
 				prompt.pendingDeliveries = Math.max(0, (prompt.pendingDeliveries ?? 0) - 1);
 				if (!prompt.pendingDeliveries && prompt.closeAfterDelivery) this.closeToolTurn(binding, prompt);
-			}, () => {
+			}, (failure) => {
+				delivery.state = "failed";
+				delivery.failure = failure;
 				if (binding.prompt === prompt && prompt.writer === writer) {
-					this.cancelPrompt(binding, prompt, "Pi tool result delivery failed");
+					// Report the result that failed, even if a later one of the same turn was sent since.
+					prompt.delivery = delivery;
+					this.cancelPrompt(binding, prompt, "tool-result-delivery-failed", "Pi tool result delivery failed");
 				}
 			});
 			pending.resolve(result);
@@ -735,10 +779,11 @@ export class AntigravityRuntime {
 	 * The one way a running prompt is ended early: stop serving it, ask the agent to cancel and,
 	 * if the prompt has not ended within the grace, close the agent.
 	 */
-	private cancelPrompt(binding: Binding, prompt: ActivePrompt, reason: string): void {
+	private cancelPrompt(binding: Binding, prompt: ActivePrompt, cause: AbortCause, reason: string): void {
 		if (prompt.phase === "cancelling" || binding.prompt !== prompt) return;
 		this.transition(prompt, "cancelling");
 		prompt.cancelReason = reason;
+		prompt.abort = { cause, ...deliverySnapshot(prompt.delivery) };
 		// A tool error is itself a continuation. For owned turns, settle replies
 		// only after ACP has acknowledged the prompt ending or its process exited.
 		if (!prompt.ownedAssertLive) cancelPiTools(prompt, reason);
@@ -786,7 +831,7 @@ export class AntigravityRuntime {
 		}
 		const writer = prompt.writer;
 		const onAbort = () => {
-			if (prompt.writer === writer) this.cancelPrompt(binding, prompt, "The Pi request was aborted");
+			if (prompt.writer === writer) this.cancelPrompt(binding, prompt, "caller-signal", "The Pi request was aborted");
 		};
 		if (signal.aborted) onAbort();
 		else signal.addEventListener("abort", onAbort, { once: true });
@@ -1041,7 +1086,7 @@ export class AntigravityRuntime {
 			if (!pending || pending.timer !== timer) return;
 			if (prompt.ownedAssertLive) {
 				for (const binding of this.resolvedBindings) {
-					if (binding.prompt === prompt) { this.cancelPrompt(binding, prompt, "Pi tool call timed out"); break; }
+					if (binding.prompt === prompt) { this.cancelPrompt(binding, prompt, "deadline", "Pi tool call timed out"); break; }
 				}
 				return;
 			}
@@ -1059,7 +1104,7 @@ export class AntigravityRuntime {
 		const writer = prompt?.writer;
 		const assertLive = prompt?.phase === "attached" ? prompt.ownedAssertLive : undefined;
 		return () => {
-			if (!prompt || !assertLive || binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") throw abortError();
+			if (!prompt || !assertLive || binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") throw abortedBy("binding-mismatch");
 			assertLive();
 		};
 	}
@@ -1356,6 +1401,67 @@ async function raceAuthentication<T>(
 		step.then((value) => ({ authenticated: false as const, value })),
 		authentication.then(() => ({ authenticated: true as const })),
 	]);
+}
+
+/** Records the first cause seen for a thrown value and returns the value unchanged. */
+function noteAbortCause<T>(error: T, cause: AbortCause): T {
+	if (error !== null && typeof error === "object" && !notedAbortCauses.has(error)) notedAbortCauses.set(error, cause);
+	return error;
+}
+
+function abortedBy(cause: AbortCause): AntigravityAcpError {
+	return noteAbortCause(abortError(), cause);
+}
+
+/** The same options, with whatever the ownership guard throws noted as lost liveness. */
+function noteGuardFailures(options: AntigravityStreamOptions): AntigravityStreamOptions {
+	const assertLive = options.ownedAssertLive;
+	if (!assertLive) return options;
+	return {
+		...options,
+		ownedAssertLive: () => {
+			try {
+				assertLive.call(options);
+			} catch (error) {
+				throw noteAbortCause(error, "liveness-lost");
+			}
+		},
+	};
+}
+
+function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnostics, "toolResultDelivery"> {
+	if (!delivery) return {};
+	const { sentAt, ...fields } = delivery;
+	return { toolResultDelivery: { ...fields, msSinceSent: Math.round(performance.now() - sentAt) } };
+}
+
+/** The cause cancelPrompt decided first; otherwise what the error or this turn's signal shows. */
+function abortDiagnostics(
+	prompt: ActivePrompt | undefined,
+	error: unknown,
+	signal: AbortSignal | undefined,
+	stopReason?: string,
+): AbortDiagnostics {
+	const decided = prompt?.abort ?? {
+		cause: (error !== null && typeof error === "object" ? notedAbortCauses.get(error) : undefined) ??
+			(signal?.aborted ? "caller-signal" : "other"),
+		...deliverySnapshot(prompt?.delivery),
+	};
+	return { ...decided, ...(stopReason === undefined ? {} : { acpStopReason: closedStopReason(stopReason) }) };
+}
+
+// The agent's value is untrusted text, so only the protocol's own values are kept.
+function closedStopReason(value: string): NonNullable<AbortDiagnostics["acpStopReason"]> {
+	switch (value) {
+		case "end_turn":
+		case "max_tokens":
+		case "max_turn_requests":
+		case "refusal":
+		case "cancelled":
+			return value;
+		default:
+			return "other";
+	}
 }
 
 function isAbort(error: unknown): boolean {

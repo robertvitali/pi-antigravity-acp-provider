@@ -9,6 +9,38 @@ export type AntigravityAcpErrorCode =
 	| "invalid_input"
 	| "version";
 
+/** Why a request ended `aborted`. Closed, so it is safe to keep in a run record. */
+export type AbortCause =
+	| "caller-signal"
+	| "provider-cancelled"
+	| "deadline"
+	| "tool-result-delivery-failed"
+	| "binding-mismatch"
+	| "liveness-lost"
+	| "superseded"
+	| "provider-shutdown"
+	| "other";
+
+/** Why the MCP bridge did not write a Pi tool result to the agent. */
+export type DeliveryFailure = "request-closed" | "guard-rejected" | "not-written";
+
+/** Diagnostic record of an abort: enums and a duration only, never content or identifiers. */
+export interface AbortDiagnostics {
+	cause: AbortCause;
+	/** Present once the ACP prompt has been answered. */
+	acpStopReason?: "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "other";
+	/** The prompt's last Pi tool result, as it stood when the cause was recorded. */
+	toolResultDelivery?: {
+		/** `untracked`: handed to the bridge by a prompt without an ownership guard, which reports no outcome. */
+		state: "pending" | "delivered" | "failed" | "untracked";
+		/** Since the result was handed to the bridge. */
+		msSinceSent: number;
+		failure?: DeliveryFailure;
+		/** With `guard-rejected`: which check refused the result. */
+		rejectedBy?: "binding-mismatch" | "liveness-lost";
+	};
+}
+
 export class AntigravityAcpError extends Error {
 	constructor(
 		readonly code: AntigravityAcpErrorCode,

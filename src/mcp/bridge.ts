@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { types } from "node:util";
 import { Value } from "typebox/value";
 
-import { AntigravityAcpError } from "../acp/errors.js";
+import { AntigravityAcpError, type DeliveryFailure } from "../acp/errors.js";
 import { PACKAGE_VERSION, PERMISSION_TOOL_NAME } from "../constants.js";
 
 const BODY_LIMIT = 1024 * 1024;
@@ -34,9 +34,9 @@ interface BridgeTool {
 }
 
 // Ownership is strictly local. Never put deadline hooks into MCP payloads.
-interface Delivery { assertLive: () => void; delivered?: () => void; undelivered?: () => void }
+interface Delivery { assertLive: () => void; delivered?: () => void; undelivered?: (failure: DeliveryFailure) => void }
 const resultGuards = new WeakMap<CallToolResult, Delivery>();
-export function bindToolResultGuard(result: CallToolResult, assertLive: () => void, delivered?: () => void, undelivered?: () => void): void {
+export function bindToolResultGuard(result: CallToolResult, assertLive: () => void, delivered?: () => void, undelivered?: (failure: DeliveryFailure) => void): void {
 	resultGuards.set(result, {assertLive, ...(delivered && {delivered}), ...(undelivered && {undelivered})});
 }
 
@@ -249,7 +249,7 @@ export class PiMcpBridge {
 				const signal = AbortSignal.any([abandoned.signal, extra.signal, ...(registered ? [registered.signal] : [])]);
 				const result = await this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args }, signal);
 				const guard = resultGuards.get(result);
-				if (guard && abandoned.signal.aborted) guard.undelivered?.();
+				if (guard && abandoned.signal.aborted) guard.undelivered?.("request-closed");
 				else if (guard) deliveries.set(extra.requestId, guard);
 				return result;
 			} finally { registered?.release(); }
@@ -288,7 +288,7 @@ export class PiMcpBridge {
 						if (id === undefined || !ids.has(id)) throw new Error("Unattributable MCP response");
 						guard = deliveries.get(id);
 						try { guard?.assertLive(); }
-						catch { deliveries.delete(id); guard?.undelivered?.(); continue; }
+						catch { deliveries.delete(id); guard?.undelivered?.("guard-rejected"); continue; }
 					}
 					await new Promise<void>((resolve, reject) => response.write(value, (err) => err ? reject(err) : resolve()));
 					if (id !== undefined) deliveries.delete(id);
@@ -297,7 +297,8 @@ export class PiMcpBridge {
 			} finally { await reader.cancel().catch(() => {}); }
 			response.end();
 		} finally {
-			for (const guard of deliveries.values()) guard.undelivered?.();
+			const failure: DeliveryFailure = response.destroyed || abandoned.signal.aborted ? "request-closed" : "not-written";
+			for (const guard of deliveries.values()) guard.undelivered?.(failure);
 			await transport.close();
 			await protocol.close();
 		}

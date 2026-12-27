@@ -8,7 +8,7 @@ import {
 	type ToolCall,
 } from "@earendil-works/pi-ai";
 
-import { errorMessage } from "../acp/errors.js";
+import { type AbortDiagnostics, errorMessage } from "../acp/errors.js";
 import { emptyUsage } from "./usage.js";
 
 export class PiEventWriter {
@@ -82,12 +82,18 @@ export class PiEventWriter {
 		this.stream.end();
 	}
 
-	fail(cause: unknown, aborted = false): void {
+	fail(cause: unknown, aborted = false, abort?: AbortDiagnostics): void {
 		if (this.terminal) return;
 		this.closeOpen();
 		this.terminal = true;
 		this.message.stopReason = aborted ? "aborted" : "error";
 		this.message.errorMessage = errorMessage(cause);
+		if (aborted && abort) {
+			this.message.diagnostics = [
+				...(this.message.diagnostics ?? []),
+				{ type: "antigravity_abort", timestamp: Date.now(), details: { ...abort } },
+			];
+		}
 		this.stream.push({
 			type: "error",
 			reason: aborted ? "aborted" : "error",
