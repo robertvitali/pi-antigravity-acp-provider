@@ -299,9 +299,7 @@ export class PiMcpBridge {
 		} finally {
 			// Diagnostic only: read nothing when no delivery is pending, and never throw ahead of the callbacks and closes.
 			let failure: DeliveryFailure = "not-written";
-			if (deliveries.size > 0) {
-				try { if (response.destroyed || abandoned.signal.aborted) failure = "request-closed"; } catch { /* keep the default */ }
-			}
+			try { if (deliveries.size > 0 && (response.destroyed || abandoned.signal.aborted)) failure = "request-closed"; } catch { /* keep the default */ }
 			for (const guard of deliveries.values()) guard.undelivered?.(failure);
 			await transport.close();
 			await protocol.close();

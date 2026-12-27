@@ -276,7 +276,7 @@ export class AntigravityRuntime {
 		void withOwnedDispatchGuard(dispatchGuard, () => this.runQueued(model, context, options, writer, call)).catch((error: unknown) => {
 			const signalled = options.signal?.aborted === true;
 			const aborted = signalled || isAbort(error);
-			writer.fail(error, aborted, aborted ? abortDiagnostics(call, signalled) : undefined);
+			writer.fail(error, aborted, aborted ? attempt(() => abortDiagnostics(call, signalled)) : undefined);
 		});
 		return writer;
 	}
@@ -491,7 +491,7 @@ export class AntigravityRuntime {
 				binding.toolFingerprint === piToolFingerprint(tools) &&
 				options.signal?.aborted !== true
 			) {
-				call.attach = waiting;
+				attempt(() => { call.attach = waiting; });
 				this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive, call);
 				await this.awaitPrompt(binding, waiting, options.signal);
 				return;
@@ -542,11 +542,11 @@ export class AntigravityRuntime {
 		try {
 			if (binding.modelId !== acpModelId) {
 				assertLive();
-				binding.modelChange = call;
+				attempt(() => { binding.modelChange = call; });
 				try {
 					await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
 				} finally {
-					binding.modelChange = undefined;
+					attempt(() => { binding.modelChange = undefined; });
 				}
 				binding.modelId = acpModelId;
 				// The reported window belonged to the previous model. Keep its resident usage, as
@@ -635,7 +635,7 @@ export class AntigravityRuntime {
 				if (started.writer === writer) this.cancelPrompt(owner, started, "caller-signal", "The Pi request was aborted");
 			};
 			options.signal?.addEventListener("abort", onAbort, { once: true });
-			call.listening = true;
+			attempt(() => { call.listening = true; });
 			assertLive();
 			// Charged as the frame is handed to the agent, past every local guard: a report received while the
 			// request still waits to be written does not cover it, and one never written never enters context.
@@ -665,7 +665,7 @@ export class AntigravityRuntime {
 			this.persistBinding(binding);
 			switch (response.stopReason) {
 				case "cancelled":
-					decideAbort(started.abort, "provider-cancelled");
+					attempt(() => decideAbort(started.abort, "provider-cancelled"));
 					throw abortError();
 				case "max_tokens":
 				case "max_turn_requests":
@@ -689,7 +689,7 @@ export class AntigravityRuntime {
 			// The signal is not read here. An abort during a model change, before the listener exists,
 			// reports a recorded refusal (dispatch guard or permission reply) or `other`: a stale
 			// connection error can reject that request while the caller's signal is still live.
-			failed.fail(failure, aborted, aborted ? abortDiagnostics(call, false, prompt?.delivery, acpStopReason, discardedUnread) : undefined);
+			failed.fail(failure, aborted, aborted ? attempt(() => abortDiagnostics(call, false, prompt?.delivery, acpStopReason, discardedUnread)) : undefined);
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
 		} finally {
@@ -780,7 +780,7 @@ export class AntigravityRuntime {
 			prompt.tools.delete(pending.invocation.id);
 			pending.settled = true;
 			const delivery: ToolDelivery = { state: assertLive ? "pending" : "untracked", sentAt: clock() };
-			prompt.delivery = delivery;
+			attempt(() => { prompt.delivery = delivery; });
 			if (assertLive) bindToolResultGuard(result, () => {
 				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") {
 					delivery.rejectedBy = "binding-mismatch";
@@ -802,7 +802,7 @@ export class AntigravityRuntime {
 				delivery.failure = failure;
 				if (binding.prompt === prompt && prompt.writer === writer) {
 					// Report the result that failed, even if a later one of the same turn was sent since.
-					prompt.delivery = delivery;
+					attempt(() => { prompt.delivery = delivery; });
 					this.cancelPrompt(binding, prompt, "tool-result-delivery-failed", "Pi tool result delivery failed");
 				}
 			});
@@ -818,7 +818,7 @@ export class AntigravityRuntime {
 		if (prompt.phase === "cancelling" || binding.prompt !== prompt) return;
 		this.transition(prompt, "cancelling");
 		prompt.cancelReason = reason;
-		decideAbort(prompt.abort, cause, deliverySnapshot(prompt.delivery));
+		attempt(() => decideAbort(prompt.abort, cause, deliverySnapshot(prompt.delivery)));
 		// A tool error is itself a continuation. For owned turns, settle replies
 		// only after ACP has acknowledged the prompt ending or its process exited.
 		if (!prompt.ownedAssertLive) cancelPiTools(prompt, reason);
@@ -1161,8 +1161,10 @@ export class AntigravityRuntime {
 	 */
 	private permissionGuard(binding: Binding | undefined): (() => void) | undefined {
 		return this.receiptGuard(binding, (cause) => {
-			if (binding?.prompt) decideAbort(binding.prompt.abort, cause);
-			if (binding?.modelChange) decideAbort(binding.modelChange, cause);
+			attempt(() => {
+				if (binding?.prompt) decideAbort(binding.prompt.abort, cause);
+				if (binding?.modelChange) decideAbort(binding.modelChange, cause);
+			});
 		});
 	}
 
@@ -1460,15 +1462,28 @@ async function raceAuthentication<T>(
 	]);
 }
 
+/** Diagnostic bookkeeping runs through this, so its own failure never reaches the flow around it. */
+function attempt<T>(step: () => T): T | undefined {
+	try {
+		return step();
+	} catch {
+		return undefined;
+	}
+}
+
 function decideAbort(record: AbortRecord, cause: AbortCause, delivery?: AbortRecord["delivery"]): void {
-	if (record.cause !== undefined) return;
-	record.cause = cause;
-	if (delivery !== undefined) record.delivery = delivery;
+	attempt(() => {
+		if (record.cause !== undefined) return;
+		record.cause = cause;
+		if (delivery !== undefined) record.delivery = delivery;
+	});
 }
 
 function refuse(record: AbortRecord, cause: NonNullable<AbortRecord["refused"]>): void {
-	if (record.listening) decideAbort(record, cause);
-	else record.refused ??= cause;
+	attempt(() => {
+		if (record.listening) decideAbort(record, cause);
+		else record.refused ??= cause;
+	});
 }
 
 /** Runs an ownership guard, recording a refusal as it happens. What it throws passes through. */
