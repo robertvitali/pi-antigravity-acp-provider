@@ -144,7 +144,7 @@ it.each(["state", "failure"] as const)("an injected diagnostic delivery %s sette
   const closes = { server: serverClose.mock.calls.length, transport: transportClose.mock.calls.length };
   h.finish("end_turn");
   const message = await drain(writer);
-  if (process.env.EXPECT_DIAGNOSTICS === "1") expect(hit).toBe(true);
+  expect(hit).toBe(true);
   expect({ stop: message.stopReason, error: message.errorMessage, cancels: h.cancel.mock.calls.length, closes }).toEqual({ stop: "aborted", error: MESSAGE, cancels: 1, closes: {server: 1, transport: 1} });
  } finally { await h.runtime.close(); }
 });
@@ -165,7 +165,7 @@ it("an injected delivered-state setter cannot skip the existing delivery account
   const { pendingDeliveries: pending, phase } = turn.binding.prompt;
   h.finish("end_turn");
   const message = await drain(writer);
-  if (process.env.EXPECT_DIAGNOSTICS === "1") expect(hit).toBe(true);
+  expect(hit).toBe(true);
   await heldRequest;
   expect({ pending, phase, stop: message.stopReason }).toEqual({ pending: 0, phase: "detached", stop: "toolUse" });
  } finally { await h.runtime.close(); }
@@ -221,7 +221,7 @@ it("a rejectedBy setter fault does not change the bridge refusal outcome", async
   const writer = turn.resume();
   await turn.request;
   const message = await drain(writer);
-  if (process.env.EXPECT_DIAGNOSTICS === "1") expect(hit).toBe(true);
+  expect(hit).toBe(true);
   expect({ stop: message.stopReason, error: message.errorMessage, cancels: h.cancel.mock.calls.length }).toEqual({ stop: "aborted", error: MESSAGE, cancels: 1 });
  } finally { await h.runtime.close(); }
 });

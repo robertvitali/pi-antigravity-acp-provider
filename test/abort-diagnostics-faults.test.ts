@@ -242,11 +242,13 @@ it("bridge cleanup survives a fault in its diagnostic map size read", async () =
  const h = harness();
  const size = Object.getOwnPropertyDescriptor(Map.prototype, "size")!.get!;
  let spy: ReturnType<typeof vi.spyOn> | undefined;
+ let hit = false;
  try {
   const response = httpResponse(done => {
    spy = vi.spyOn(Map.prototype, "size", "get").mockImplementation(function(this: Map<unknown, unknown>) {
     if (new Error().stack?.split("\n").find(line => line.includes("PiMcpBridge.handle") && line.includes("bridge.ts"))) {
      spy?.mockRestore();
+     hit = true;
      throw new Error("injected finally map size fault");
     }
     return size.call(this);
@@ -260,7 +262,7 @@ it("bridge cleanup survives a fault in its diagnostic map size read", async () =
   spy?.mockRestore();
   h.finish("end_turn");
   const msg = await drain(writer);
+  expect(hit).toBe(true);
   expect({ stop: msg.stopReason, error: msg.errorMessage, cancels: h.cancel.mock.calls.length }).toEqual({ stop: "aborted", error: MESSAGE, cancels: 1 });
  } finally { spy?.mockRestore(); await h.runtime.close(); }
 });
-

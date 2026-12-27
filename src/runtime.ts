@@ -1500,7 +1500,8 @@ function clock(): number {
 	try {
 		return performance.now();
 	} catch {
-		return Number.NaN;
+		// An expression, not a property read, so the fallback itself cannot throw.
+		return 0 / 0;
 	}
 }
 
