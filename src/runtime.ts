@@ -124,12 +124,19 @@ interface ActivePrompt {
 
 /**
  * Diagnostics only: the one place an abort cause is recorded, at the moment it is decided. Each Pi
- * call has one, which becomes its prompt's. The first decision stays.
+ * call has one, which becomes its prompt's. The first decision stays. Nothing here reads the
+ * options or the caller's signal: that would change behaviour for lazy or accessor-backed options.
  */
 interface AbortRecord {
 	cause?: AbortCause;
 	/** A cancellation's own snapshot, possibly empty. Without one, the report takes it. */
 	delivery?: Pick<AbortDiagnostics, "toolResultDelivery">;
+	/** Set once the prompt's abort listener is installed: a signal that fires from then on records itself. */
+	listening?: boolean;
+	/** A refusal met before that. It yields to a signal that the report finds fired. */
+	refused?: "binding-mismatch" | "liveness-lost";
+	/** The waiting prompt this returning turn tried to attach to. */
+	attach?: ActivePrompt;
 }
 
 type ToolDelivery = Omit<NonNullable<AbortDiagnostics["toolResultDelivery"]>, "msSinceSent"> & { sentAt: number };
@@ -263,10 +270,11 @@ export class AntigravityRuntime {
 		}
 		const call: AbortRecord = {};
 		const guard = options.ownedAssertLive;
-		const dispatchGuard = guard && (() => checkLive(call, guard, options.signal));
+		const dispatchGuard = guard && (() => checkLive(call, guard));
 		void withOwnedDispatchGuard(dispatchGuard, () => this.runQueued(model, context, options, writer, call)).catch((error: unknown) => {
-			const aborted = options.signal?.aborted === true || isAbort(error);
-			writer.fail(error, aborted, aborted ? abortDiagnostics(call, undefined, options.signal) : undefined);
+			const signalled = options.signal?.aborted === true;
+			const aborted = signalled || isAbort(error);
+			writer.fail(error, aborted, aborted ? abortDiagnostics(call, signalled) : undefined);
 		});
 		return writer;
 	}
@@ -454,7 +462,7 @@ export class AntigravityRuntime {
 		writer: PiEventWriter,
 		call: AbortRecord,
 	): Promise<void> {
-		const assertLive = () => checkLive(call, () => options.ownedAssertLive?.(), options.signal);
+		const assertLive = () => checkLive(call, () => options.ownedAssertLive?.());
 		this.assertActive();
 		assertLive();
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
@@ -481,23 +489,14 @@ export class AntigravityRuntime {
 				binding.toolFingerprint === piToolFingerprint(tools) &&
 				options.signal?.aborted !== true
 			) {
-				try {
-					this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive, call, options.signal);
-				} catch (error) {
-					// Report here, where the prompt's delivery state is at hand; stream() cannot reach it.
-					// A refused turn can leave the prompt waiting, so its refusal stays on this call's
-					// record; an earlier decision about the prompt still comes first.
-					const record = waiting.abort.cause ? waiting.abort : call;
-					if (isAbort(error)) writer.fail(error, true, abortDiagnostics(record, waiting.delivery, options.signal));
-					throw error;
-				}
+				call.attach = waiting;
+				this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive, call);
 				await this.awaitPrompt(binding, waiting, options.signal);
 				return;
 			}
 			// A newer request, changed tools, an aborted request or a result for a call the agent
 			// was already told had timed out: the prompt cannot use this turn.
-			const cause = options.signal?.aborted ? "caller-signal" : "superseded";
-			this.cancelPrompt(binding, waiting, cause, "Pi continued without returning every requested tool result");
+			this.cancelPrompt(binding, waiting, "superseded", "Pi continued without returning every requested tool result");
 		}
 
 		let release!: () => void;
@@ -536,11 +535,14 @@ export class AntigravityRuntime {
 		let settle: (() => void) | undefined;
 		let acpPromptEnded = false;
 		let acpStopReason: string | undefined;
+		let changingModel = false;
 		let onAbort: (() => void) | undefined;
 		try {
 			if (binding.modelId !== acpModelId) {
 				assertLive();
+				changingModel = true;
 				await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
+				changingModel = false;
 				binding.modelId = acpModelId;
 				// The reported window belonged to the previous model. Keep its resident usage, as
 				// estimated bytes, and use the new model's window until the next valid report.
@@ -597,7 +599,10 @@ export class AntigravityRuntime {
 			if (guide !== undefined) parts.prompt.unshift({ type: "text", text: guide });
 			// Enforced on what is finally sent, so nothing added or rewritten above escapes it.
 			assertPromptFits(parts.prompt, { ...budget, reservedTextBytes: 0 });
-			if (options.signal?.aborted) throw abortError();
+			if (options.signal?.aborted) {
+				decideAbort(call, "caller-signal");
+				throw abortError();
+			}
 			assertLive();
 			const started: ActivePrompt = {
 				phase: "attached",
@@ -625,6 +630,7 @@ export class AntigravityRuntime {
 				if (started.writer === writer) this.cancelPrompt(owner, started, "caller-signal", "The Pi request was aborted");
 			};
 			options.signal?.addEventListener("abort", onAbort, { once: true });
+			call.listening = true;
 			assertLive();
 			// Charged as the frame is handed to the agent, past every local guard: a report received while the
 			// request still waits to be written does not cover it, and one never written never enters context.
@@ -639,7 +645,7 @@ export class AntigravityRuntime {
 				},
 			);
 			acpPromptEnded = true;
-			acpStopReason = response.stopReason;
+			acpStopReason = response?.stopReason;
 			if (started.cancelReason !== undefined) throw abortError();
 			const activeWriter = started.writer;
 			const usage = usageFromPrompt(response);
@@ -672,9 +678,11 @@ export class AntigravityRuntime {
 				binding.unreportedImages = Math.max(0, binding.unreportedImages - charge.images);
 			}
 			const failed = prompt?.writer ?? writer;
-			// This call's signal speaks only for its own turn, not for a later one of the same prompt.
-			const signal = failed === writer ? options.signal : undefined;
-			failed.fail(failure, isAbort(failure), isAbort(failure) ? abortDiagnostics(call, prompt?.delivery, signal, acpStopReason) : undefined);
+			const aborted = isAbort(failure);
+			// No listener yet during a model change; unless the dispatch guard refused that write, only
+			// the signal it was given aborts it.
+			const signalled = changingModel && !call.refused;
+			failed.fail(failure, aborted, aborted ? abortDiagnostics(call, signalled, prompt?.delivery, acpStopReason) : undefined);
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
 		} finally {
@@ -732,12 +740,11 @@ export class AntigravityRuntime {
 		returned: ReturnedResult[],
 		assertLive: (() => void) | undefined,
 		call: AbortRecord,
-		signal: AbortSignal | undefined,
 	): void {
 		const results = returned.map(({ pending, message }) => ({ pending, result: toMcpToolResult(message) }));
-		checkLive(call, assertLive, signal);
+		checkLive(call, assertLive);
 		if (prompt.ownedAssertLive && !assertLive) {
-			decideAbort(call, "binding-mismatch");
+			refuse(call, "binding-mismatch");
 			throw abortError();
 		}
 		if (assertLive) { binding.owned = true; prompt.ownedAssertLive = assertLive; }
@@ -761,11 +768,11 @@ export class AntigravityRuntime {
 		prompt.pendingDeliveries = assertLive ? results.length : 0;
 		if (held.length > 0) this.closeToolTurn(binding, prompt);
 		for (const { pending, result } of results) {
-			checkLive(call, assertLive, signal);
+			checkLive(call, assertLive);
 			clearTimeout(pending.timer);
 			prompt.tools.delete(pending.invocation.id);
 			pending.settled = true;
-			const delivery: ToolDelivery = { state: assertLive ? "pending" : "untracked", sentAt: performance.now() };
+			const delivery: ToolDelivery = { state: assertLive ? "pending" : "untracked", sentAt: clock() };
 			prompt.delivery = delivery;
 			if (assertLive) bindToolResultGuard(result, () => {
 				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") {
@@ -1451,35 +1458,63 @@ function decideAbort(record: AbortRecord, cause: AbortCause, delivery?: AbortRec
 	if (delivery) record.delivery = delivery;
 }
 
+function refuse(record: AbortRecord, cause: NonNullable<AbortRecord["refused"]>): void {
+	if (record.listening) decideAbort(record, cause);
+	else record.refused ??= cause;
+}
+
 /** Runs an ownership guard, recording a refusal as it happens. What it throws passes through. */
-function checkLive(record: AbortRecord, guard: (() => void) | undefined, signal: AbortSignal | undefined): void {
+function checkLive(record: AbortRecord, guard: (() => void) | undefined): void {
 	try {
 		guard?.();
 	} catch (error) {
-		// A signal that has already fired was decided first.
-		decideAbort(record, signal?.aborted ? "caller-signal" : "liveness-lost");
+		refuse(record, "liveness-lost");
 		throw error;
 	}
 }
 
-function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnostics, "toolResultDelivery"> {
-	if (!delivery) return {};
-	const { sentAt, ...fields } = delivery;
-	return { toolResultDelivery: { ...fields, msSinceSent: Math.round(performance.now() - sentAt) } };
+/** For diagnostic durations only, so it never throws into the flow that takes it. */
+function clock(): number {
+	try {
+		return performance.now();
+	} catch {
+		return Number.NaN;
+	}
 }
 
-/** The recorded cause; with none, what this turn's signal shows. */
+/** Undefined only if the duration could not be measured. */
+function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnostics, "toolResultDelivery"> | undefined {
+	if (!delivery) return {};
+	const { sentAt, ...fields } = delivery;
+	const msSinceSent = Math.round(clock() - sentAt);
+	return Number.isNaN(msSinceSent) ? undefined : { toolResultDelivery: { ...fields, msSinceSent } };
+}
+
+/**
+ * The recorded cause; with none, what is known of this turn. `signalled` says the runtime already
+ * knows the caller's signal fired, from a read of its own or the error in hand.
+ * A failure here only drops the entry.
+ */
 function abortDiagnostics(
-	record: AbortRecord,
-	delivery: ToolDelivery | undefined,
-	signal: AbortSignal | undefined,
+	call: AbortRecord,
+	signalled: boolean,
+	delivery?: ToolDelivery,
 	stopReason?: string,
-): AbortDiagnostics {
-	return {
-		cause: record.cause ?? (signal?.aborted ? "caller-signal" : "other"),
-		...(record.delivery ?? deliverySnapshot(delivery)),
-		...(stopReason === undefined ? {} : { acpStopReason: closedStopReason(stopReason) }),
-	};
+): AbortDiagnostics | undefined {
+	try {
+		// A refused returning turn can leave the prompt waiting, so its own refusal is on its call's
+		// record; an earlier decision about that prompt still comes first.
+		const record = call.attach?.abort.cause ? call.attach.abort : call;
+		const snapshot = record.delivery ?? deliverySnapshot(delivery ?? call.attach?.delivery);
+		if (!snapshot) return undefined;
+		return {
+			cause: record.cause ?? (signalled ? "caller-signal" : (record.refused ?? "other")),
+			...snapshot,
+			...(stopReason === undefined ? {} : { acpStopReason: closedStopReason(stopReason) }),
+		};
+	} catch {
+		return undefined;
+	}
 }
 
 // The agent's value is untrusted text, so only the protocol's own values are kept.

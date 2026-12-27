@@ -10,7 +10,7 @@ import type { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { abortError } from "../src/acp/errors.js";
 import { assertOwnedDispatch } from "../src/acp/owned-dispatch.js";
 import { PiMcpBridge } from "../src/mcp/bridge.js";
-import { AntigravityRuntime, type AntigravityRuntimeTuning, MANAGED_AUTH_MARKER } from "../src/runtime.js";
+import { AntigravityRuntime, type AntigravityRuntimeTuning, type AntigravityStreamOptions, MANAGED_AUTH_MARKER } from "../src/runtime.js";
 
 // The real runtime and the real bridge request handler, without a child process or a listening socket.
 
@@ -484,6 +484,193 @@ describe("abort cause on the remaining paths", () => {
 			await h.dispatched();
 			h.fail(abortError());
 			expectAbort(await drain(writer), { cause: "other" });
+		} finally { await h.runtime.close(); }
+	});
+});
+
+describe("diagnostics do not observe options on their own", () => {
+	/** The message once the call ends, answering a prompt that a regression sends or leaves unsent. */
+	const settle = async (h: ReturnType<typeof harness>, writer: ReturnType<AntigravityRuntime["stream"]>) => {
+		await vi.waitFor(() => expect(writer.message.errorMessage !== undefined || h.prompt.mock.calls.length > 0).toBe(true));
+		if (h.prompt.mock.calls.length > 0) h.finish("end_turn");
+		return drain(writer);
+	};
+
+	it("honors a non-enumerable, already aborted signal on owned options", async () => {
+		const h = harness();
+		try {
+			const options = Object.defineProperty({ ownedAssertLive: () => {} }, "signal", { value: AbortSignal.abort() });
+			const message = await settle(h, h.runtime.stream(model, opening, options));
+			expect(h.prompt).not.toHaveBeenCalled();
+			expect(message.stopReason).toBe("aborted");
+			expect(message.errorMessage).toBe("This operation was aborted");
+		} finally { await h.runtime.close(); }
+	});
+
+	it("runs the first ownership check before reading a lazily initialized signal", async () => {
+		const h = harness();
+		let initialized = false;
+		const signal = new AbortController().signal;
+		try {
+			const options = { sessionId: "pi-test", ownedAssertLive() { initialized = true; }, get signal() {
+				if (!initialized) throw new Error("signal read before ownership guard");
+				return signal;
+			} };
+			const message = await settle(h, h.runtime.stream(model, opening, options));
+			expect({ outcome: message.stopReason, text: message.errorMessage, sends: h.prompt.mock.calls.length }).toEqual({ outcome: "stop", text: undefined, sends: 1 });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("does not read the signal when the dispatch ownership guard runs", async () => {
+		const h = harness();
+		let duringDispatch = false;
+		let dispatchRead = false;
+		try {
+			h.prompt.mockImplementation(async (_params, _signal, onDispatch) => {
+				duringDispatch = true;
+				try { assertOwnedDispatch({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: {} }); }
+				finally { duringDispatch = false; }
+				onDispatch?.();
+				return { stopReason: "end_turn" };
+			});
+			const options = { sessionId: "pi-test", ownedAssertLive() { if (duringDispatch && dispatchRead) throw abortError(); }, get signal(): AbortSignal | undefined {
+				if (duringDispatch) dispatchRead = true;
+				return undefined;
+			} };
+			const message = await drain(h.runtime.stream(model, opening, options as AntigravityStreamOptions));
+			expect({ outcome: message.stopReason, text: message.errorMessage, dispatchRead }).toEqual({ outcome: "stop", text: undefined, dispatchRead: false });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("reports a prompt failure without reading the signal first", async () => {
+		const h = harness();
+		let writer!: ReturnType<AntigravityRuntime["stream"]>;
+		let rejecting = false;
+		let readEarly = false;
+		try {
+			const options = { sessionId: "pi-test", get signal(): AbortSignal | undefined {
+				if (rejecting && !writer.message.errorMessage && !readEarly) {
+					readEarly = true;
+					throw abortError();
+				}
+				return undefined;
+			} };
+			writer = h.runtime.stream(model, opening, options as AntigravityStreamOptions);
+			await h.dispatched();
+			rejecting = true;
+			h.fail(new Error("original prompt failure"));
+			const message = await drain(writer);
+			expect({ outcome: message.stopReason, text: message.errorMessage }).toEqual({ outcome: "error", text: "original prompt failure" });
+		} finally { await h.runtime.close(); }
+	});
+});
+
+describe("abort cause from what the runtime already knows", () => {
+	/** Runs `action` when the message content is first read. */
+	const whenRead = (message: unknown, action: () => void) => {
+		const target = message as { content: unknown };
+		const content = target.content;
+		Object.defineProperty(target, "content", { configurable: true, get: () => { action(); return content; } });
+	};
+
+	it("keeps the caller signal when it fires before attach refuses a dropped guard", async () => {
+		const h = harness();
+		try {
+			const turn = await toolTurn(h);
+			const controller = new AbortController();
+			whenRead(turn.context.messages.at(-1), () => controller.abort());
+			const writer = h.runtime.stream(model, turn.context, { sessionId: "pi-test", apiKey: MANAGED_AUTH_MARKER, signal: controller.signal });
+			expectAbort(await drain(writer), { cause: "caller-signal" });
+		} finally { await h.runtime.close(); }
+	});
+
+	it.each([
+		[false, "caller-signal"],
+		[true, "binding-mismatch"],
+	])("keeps the prompt's state when the guard and the signal fail an attach, after an earlier refusal: %s", async (earlier, cause) => {
+		const h = harness();
+		try {
+			let expired = false;
+			const controller = new AbortController();
+			const ownedAssertLive = () => { if (expired) { controller.abort(); throw new Error("expired"); } };
+			const turn = await toolTurn(h, { ownedAssertLive });
+			// A second tool turn, so the waiting prompt holds a delivered result.
+			const second = turn.resume();
+			await turn.request;
+			const request = mcpCall(turn.binding.bridge);
+			const answer = await drain(second);
+			const call = answer.content.find((block) => block.type === "toolCall");
+			if (answer.stopReason !== "toolUse" || call?.type !== "toolCall") throw new Error("missing tool turn");
+			const context: Context = { tools, messages: [...turn.context.messages, answer, { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "PRIVATE-RESULT" }], isError: false, timestamp: 3 }] };
+			if (earlier) (await askPermission(h, turn.binding))();
+			whenRead(context.messages.at(-1), () => { expired = true; });
+			const message = await drain(h.runtime.stream(model, context, { sessionId: "pi-test", apiKey: MANAGED_AUTH_MARKER, ownedAssertLive, signal: controller.signal }));
+			expect(message.stopReason).toBe("aborted");
+			expect(message.errorMessage).toBe("expired");
+			expect(message.diagnostics?.map((entry) => entry.details)).toEqual([{ cause, toolResultDelivery: delivery("delivered") }]);
+			await h.runtime.close();
+			await request;
+		} finally { await h.runtime.close(); }
+	});
+
+	it("records a signal that fires while the prompt is built", async () => {
+		const h = harness();
+		try {
+			const controller = new AbortController();
+			const context: Context = { tools, messages: [{ role: "user", content: "PRIVATE-PROMPT", timestamp: 1 }] };
+			whenRead(context.messages[0], () => controller.abort());
+			const message = await drain(h.runtime.stream(model, context, { sessionId: "pi-test", signal: controller.signal }));
+			expectAbort(message, { cause: "caller-signal" });
+			expect(h.prompt).not.toHaveBeenCalled();
+		} finally { await h.runtime.close(); }
+	});
+
+	it("records a signal that fires while the model is being changed", async () => {
+		const h = harness();
+		try {
+			const controller = new AbortController();
+			const first = h.runtime.stream(model, opening, { sessionId: "pi-test" });
+			await h.dispatched();
+			h.finish("end_turn");
+			const answer = await drain(first);
+			(await h.binding()).connection.setModel = async () => { controller.abort(); throw abortError(); };
+			const context: Context = { tools, messages: [...opening.messages, answer, { role: "user", content: "again", timestamp: 3 }] };
+			const message = await drain(h.runtime.stream({ ...model, id: "gemini-other" }, context, { sessionId: "pi-test", signal: controller.signal }));
+			expectAbort(message, { cause: "caller-signal" });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("records lost liveness when the guard refuses the model change", async () => {
+		const h = harness();
+		try {
+			let expired = false;
+			const options = { sessionId: "pi-test", ownedAssertLive: () => { if (expired) throw abortError(); } };
+			const first = h.runtime.stream(model, opening, options);
+			await h.dispatched();
+			h.finish("end_turn");
+			const answer = await drain(first);
+			(await h.binding()).connection.setModel = async () => {
+				expired = true;
+				assertOwnedDispatch({ jsonrpc: "2.0", id: 1, method: "session/set_model", params: {} });
+			};
+			const context: Context = { tools, messages: [...opening.messages, answer, { role: "user", content: "again", timestamp: 3 }] };
+			expectAbort(await drain(h.runtime.stream({ ...model, id: "gemini-other" }, context, options)), { cause: "liveness-lost" });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("reports the abort without an entry when the diagnostic itself fails", async () => {
+		const h = harness();
+		try {
+			const turn = await toolTurn(h);
+			const writer = turn.resume();
+			await turn.request;
+			const clock = vi.spyOn(performance, "now").mockImplementation(() => { throw new Error("no clock"); });
+			h.finish("cancelled");
+			const message = await drain(writer);
+			clock.mockRestore();
+			expect(message.stopReason).toBe("aborted");
+			expect(message.errorMessage).toBe(MESSAGE);
+			expect(message.diagnostics).toBeUndefined();
 		} finally { await h.runtime.close(); }
 	});
 });

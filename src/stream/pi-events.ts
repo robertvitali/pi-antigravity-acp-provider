@@ -89,10 +89,14 @@ export class PiEventWriter {
 		this.message.stopReason = aborted ? "aborted" : "error";
 		this.message.errorMessage = errorMessage(cause);
 		if (aborted && abort) {
-			this.message.diagnostics = [
-				...(this.message.diagnostics ?? []),
-				{ type: "antigravity_abort", timestamp: Date.now(), details: { ...abort } },
-			];
+			try {
+				this.message.diagnostics = [
+					...(this.message.diagnostics ?? []),
+					{ type: "antigravity_abort", timestamp: Date.now(), details: { ...abort } },
+				];
+			} catch {
+				// The entry is optional; the report of the abort is not.
+			}
 		}
 		this.stream.push({
 			type: "error",
