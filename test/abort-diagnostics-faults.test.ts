@@ -213,7 +213,7 @@ it.each(["read", "write", "timestamp"] as const)("keeps terminal abort intact wh
   const msg = await drain(writer);
   restore?.mockRestore();
   expect({ stop: msg.stopReason, error: msg.errorMessage }).toEqual({ stop: "aborted", error: MESSAGE });
-  if (process.env.EXPECT_DIAGNOSTICS === "1") expect(hit).toBe(true);
+  expect(hit).toBe(true);
  } finally { await h.runtime.close(); }
 });
 

@@ -274,9 +274,10 @@ export class AntigravityRuntime {
 		const guard = options.ownedAssertLive;
 		const dispatchGuard = guard && (() => checkLive(call, guard));
 		void withOwnedDispatchGuard(dispatchGuard, () => this.runQueued(model, context, options, writer, call)).catch((error: unknown) => {
-			const signalled = options.signal?.aborted === true;
-			const aborted = signalled || isAbort(error);
-			writer.fail(error, aborted, aborted ? attempt(() => abortDiagnostics(call, signalled)) : undefined);
+			// Classified in argument position, so `fail` is looked up first, as before.
+			let signalled = false;
+			let aborted = false;
+			writer.fail(error, (aborted = (signalled = options.signal?.aborted === true) || isAbort(error)), aborted ? attempt(() => abortDiagnostics(call, signalled)) : undefined);
 		});
 		return writer;
 	}
@@ -684,12 +685,11 @@ export class AntigravityRuntime {
 				binding.unreportedBytes = Math.max(0, binding.unreportedBytes - charge.bytes);
 				binding.unreportedImages = Math.max(0, binding.unreportedImages - charge.images);
 			}
-			const failed = prompt?.writer ?? writer;
-			const aborted = isAbort(failure);
+			let aborted = false;
 			// The signal is not read here. An abort during a model change, before the listener exists,
 			// reports a recorded refusal (dispatch guard or permission reply) or `other`: a stale
 			// connection error can reject that request while the caller's signal is still live.
-			failed.fail(failure, aborted, aborted ? attempt(() => abortDiagnostics(call, false, prompt?.delivery, acpStopReason, discardedUnread)) : undefined);
+			(prompt?.writer ?? writer).fail(failure, (aborted = isAbort(failure)), aborted ? attempt(() => abortDiagnostics(call, false, prompt?.delivery, acpStopReason, discardedUnread)) : undefined);
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
 		} finally {
@@ -783,23 +783,22 @@ export class AntigravityRuntime {
 			attempt(() => { prompt.delivery = delivery; });
 			if (assertLive) bindToolResultGuard(result, () => {
 				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") {
-					delivery.rejectedBy = "binding-mismatch";
+					attempt(() => { delivery.rejectedBy = "binding-mismatch"; });
 					throw abortError();
 				}
 				try {
 					assertLive();
 				} catch (error) {
-					delivery.rejectedBy = "liveness-lost";
+					attempt(() => { delivery.rejectedBy = "liveness-lost"; });
 					throw error;
 				}
 			}, () => {
-				delivery.state = "delivered";
+				attempt(() => { delivery.state = "delivered"; });
 				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") return;
 				prompt.pendingDeliveries = Math.max(0, (prompt.pendingDeliveries ?? 0) - 1);
 				if (!prompt.pendingDeliveries && prompt.closeAfterDelivery) this.closeToolTurn(binding, prompt);
 			}, (failure) => {
-				delivery.state = "failed";
-				delivery.failure = failure;
+				attempt(() => { delivery.state = "failed"; delivery.failure = failure; });
 				if (binding.prompt === prompt && prompt.writer === writer) {
 					// Report the result that failed, even if a later one of the same turn was sent since.
 					attempt(() => { prompt.delivery = delivery; });
@@ -1527,7 +1526,7 @@ function abortDiagnostics(
 	signalled: boolean,
 	delivery?: ToolDelivery,
 	stopReason?: string,
-	replied = false,
+	discardedUnread = false,
 ): AbortDiagnostics | undefined {
 	try {
 		// A refused returning turn can leave the prompt waiting, so its own refusal is on its call's
@@ -1539,7 +1538,7 @@ function abortDiagnostics(
 			cause: record.cause ?? (signalled ? "caller-signal" : (record.refused ?? "other")),
 			...snapshot,
 			// A reply the runtime discarded after its own cancellation is never read, as before.
-			...(stopReason !== undefined ? { acpStopReason: closedStopReason(stopReason) } : replied ? { acpStopReason: "unread" as const } : {}),
+			...(stopReason !== undefined ? { acpStopReason: closedStopReason(stopReason) } : discardedUnread ? { acpStopReason: "unread" as const } : {}),
 		};
 	} catch {
 		return undefined;
