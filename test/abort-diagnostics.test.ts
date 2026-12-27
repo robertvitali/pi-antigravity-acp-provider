@@ -1,9 +1,11 @@
+import { ClientSideConnection, type RequestPermissionResponse } from "@agentclientprotocol/sdk";
 import type { Context, Model } from "@earendil-works/pi-ai";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { boundedNdjsonStream } from "../src/acp/bounded-stream.js";
 import type { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { abortError } from "../src/acp/errors.js";
 import { assertOwnedDispatch } from "../src/acp/owned-dispatch.js";
@@ -116,7 +118,7 @@ async function toolTurn(h: ReturnType<typeof harness>, options: { ownedAssertLiv
 		const resolve = pending.resolve;
 		pending.resolve = (result: unknown) => { resolve(result); action(); };
 	};
-	return { binding, request, response, resume, onResult };
+	return { binding, context, request, response, resume, onResult };
 }
 
 describe("abort cause", () => {
@@ -229,10 +231,14 @@ describe("abort cause around a Pi tool result", () => {
 		const h = harness();
 		try {
 			const controller = new AbortController();
+			// Unanswered until the delivery has failed too, so both decisions precede the report.
+			h.cancel.mockImplementation(async () => {});
 			const turn = await toolTurn(h);
 			turn.onResult(() => { controller.abort(); });
-			const message = await drain(turn.resume(controller.signal));
+			const writer = turn.resume(controller.signal);
 			await turn.request;
+			h.finish("cancelled");
+			const message = await drain(writer);
 			expectAbort(message, { cause: "caller-signal", acpStopReason: "cancelled", toolResultDelivery: delivery("pending") });
 		} finally { await h.runtime.close(); }
 	});
@@ -293,6 +299,191 @@ describe("abort cause around a Pi tool result", () => {
 			expectAbort(await drain(writer), { cause: "binding-mismatch", toolResultDelivery: delivery("pending") });
 			release();
 			await turn.request;
+		} finally { await h.runtime.close(); }
+	});
+});
+
+const permission = {
+	sessionId: "PRIVATE-SESSION",
+	toolCall: { toolCallId: "native", _meta: { is_mcp_tool_call: true, mcp: { server: "pi-bridge", tool: "pi_echo" } } },
+	options: [{ optionId: "once", name: "Once", kind: "allow_once" as const }],
+};
+
+/** Asks for a permission and returns what refusing to write the reply throws, if it is refused. */
+const askPermission = async (h: ReturnType<typeof harness>, binding: unknown) => {
+	const reply = await (h.runtime as any).requestPermission(binding, permission);
+	return () => {
+		try { assertOwnedDispatch({ jsonrpc: "2.0", id: "permission", result: reply }); } catch (error) { return error; }
+		throw new Error("expected permission refusal");
+	};
+};
+
+describe("abort cause decided first", () => {
+	it.each(["binding-mismatch", "liveness-lost"])("keeps a refused permission reply (%s) when the caller aborts afterwards", async (cause) => {
+		const h = harness();
+		try {
+			let release!: () => void;
+			let expired = false;
+			const controller = new AbortController();
+			const turn = await toolTurn(h, { ownedAssertLive: () => { if (expired) throw abortError(); } }, httpResponse((done) => { release = () => done(); }));
+			// Asked while no Pi turn is open, the reply is bound to none; asked during one, only liveness can refuse it.
+			const early = cause === "binding-mismatch" ? await askPermission(h, turn.binding) : undefined;
+			const writer = turn.resume(controller.signal);
+			await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+			const refuse = early ?? await askPermission(h, turn.binding);
+			expired = cause === "liveness-lost";
+			const refused = refuse();
+			h.fail(refused);
+			controller.abort();
+			expectAbort(await drain(writer), { cause, toolResultDelivery: delivery("pending") });
+			release();
+			await turn.request;
+		} finally { await h.runtime.close(); }
+	});
+
+	it.each([false, true])("keeps a permission send refused inside the ACP SDK, caller abort following: %s", async (race) => {
+		const h = harness();
+		let inbound!: ReadableStreamDefaultController<Uint8Array>;
+		let reply: RequestPermissionResponse;
+		let rejected = false;
+		let release: (() => void) | undefined;
+		const controller = new AbortController();
+		const transport = boundedNdjsonStream(new WritableStream<Uint8Array>(), new ReadableStream<Uint8Array>({ start(c) { inbound = c; } }), {
+			beforeWrite(message) {
+				try { assertOwnedDispatch(message); }
+				catch (error) {
+					rejected = true;
+					if (race) queueMicrotask(() => controller.abort());
+					throw error;
+				}
+			},
+		});
+		const client = new ClientSideConnection(() => ({ requestPermission: async () => reply, sessionUpdate: async () => {} }), transport);
+		h.prompt.mockImplementation((_params, _signal, onDispatch) => {
+			onDispatch?.();
+			return client.prompt({ sessionId: "PRIVATE-SESSION", prompt: [] });
+		});
+		h.cancel.mockImplementation(async () => {});
+		try {
+			const turn = await toolTurn(h, { ownedAssertLive: () => {} }, httpResponse((done) => { release = () => done(); }));
+			reply = await (h.runtime as any).requestPermission(turn.binding, permission);
+			const writer = turn.resume(controller.signal);
+			await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+			inbound.enqueue(new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", method: "session/request_permission", id: 42, params: permission })}\n`));
+			const message = await drain(writer);
+			expect(rejected).toBe(true);
+			expect(controller.signal.aborted).toBe(race);
+			expectAbort(message, { cause: "binding-mismatch", toolResultDelivery: delivery("pending") });
+		} finally { release?.(); inbound.close(); await h.runtime.close(); }
+	});
+
+	it("keeps lost liveness at the prompt send when the caller aborts afterwards", async () => {
+		const h = harness();
+		try {
+			let expired = false;
+			const controller = new AbortController();
+			h.prompt.mockImplementation(async () => {
+				expired = true;
+				try { assertOwnedDispatch({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: {} }); }
+				catch (error) { controller.abort(); throw error; }
+				throw new Error("expected dispatch refusal");
+			});
+			const message = await drain(h.runtime.stream(model, opening, {
+				sessionId: "pi-test",
+				signal: controller.signal,
+				ownedAssertLive: () => { if (expired) throw abortError(); },
+			}));
+			expectAbort(message, { cause: "liveness-lost" });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("keeps the caller signal when the ownership guard fails after it", async () => {
+		const h = harness();
+		try {
+			const controller = new AbortController();
+			const message = await drain(h.runtime.stream(model, opening, {
+				sessionId: "pi-test",
+				signal: controller.signal,
+				ownedAssertLive: () => { controller.abort(); throw abortError(); },
+			}));
+			expectAbort(message, { cause: "caller-signal" });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("does not carry a cause into another request through a reused error", async () => {
+		const h = harness();
+		const error = abortError();
+		try {
+			const guarded = h.runtime.stream(model, opening, { ownedAssertLive: () => { throw error; } });
+			expectAbort(await drain(guarded), { cause: "liveness-lost" });
+			const other = h.runtime.stream(model, opening, { signal: AbortSignal.abort(error) });
+			expectAbort(await drain(other), { cause: "caller-signal" });
+			expect(h.prompt).not.toHaveBeenCalled();
+		} finally { await h.runtime.close(); }
+	});
+
+	it("honors an inherited, already aborted signal on owned options", async () => {
+		const h = harness();
+		try {
+			const options = Object.assign(Object.create({ signal: AbortSignal.abort() }), { ownedAssertLive: () => {} });
+			const writer = h.runtime.stream(model, opening, options);
+			await vi.waitFor(() => expect(writer.message.errorMessage !== undefined || h.prompt.mock.calls.length > 0).toBe(true));
+			// Answer a wrongly sent prompt, so a regression fails here instead of timing out.
+			if (h.prompt.mock.calls.length > 0) h.finish("end_turn");
+			const message = await drain(writer);
+			expect(h.prompt).not.toHaveBeenCalled();
+			expect(message.stopReason).toBe("aborted");
+			// The signal's own reason, not this adapter's abort text.
+			expect(message.errorMessage).toBe("This operation was aborted");
+			expect(message.diagnostics?.map((entry) => entry.details)).toEqual([{ cause: "caller-signal" }]);
+		} finally { await h.runtime.close(); }
+	});
+});
+
+describe("abort cause on the remaining paths", () => {
+	it("records a returning turn that dropped the ownership guard", async () => {
+		const h = harness();
+		try {
+			const turn = await toolTurn(h);
+			const writer = h.runtime.stream(model, turn.context, { sessionId: "pi-test", apiKey: MANAGED_AUTH_MARKER });
+			expectAbort(await drain(writer), { cause: "binding-mismatch" });
+		} finally { await h.runtime.close(); }
+	});
+
+	it.each([
+		[false, "liveness-lost"],
+		[true, "binding-mismatch"],
+	])("records a returning turn refused on attach, after an earlier refusal of the prompt: %s", async (earlier, cause) => {
+		const h = harness();
+		try {
+			let expired = false;
+			const turn = await toolTurn(h, { ownedAssertLive: () => { if (expired) throw abortError(); } });
+			if (earlier) (await askPermission(h, turn.binding))();
+			// The result is first read after the call's own checks, on the way into the attach.
+			const result = turn.context.messages.at(-1) as { content: unknown };
+			const content = result.content;
+			Object.defineProperty(result, "content", { get: () => { expired = true; return content; } });
+			expectAbort(await drain(turn.resume()), { cause });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("records a provider shutdown during an owned prompt", async () => {
+		const h = harness();
+		try {
+			const writer = h.runtime.stream(model, opening, { sessionId: "pi-test", ownedAssertLive: () => {} });
+			await h.dispatched();
+			await h.runtime.close();
+			expectAbort(await drain(writer), { cause: "provider-shutdown", acpStopReason: "cancelled" });
+		} finally { await h.runtime.close(); }
+	});
+
+	it("records an abort nothing here decided as other", async () => {
+		const h = harness();
+		try {
+			const writer = h.runtime.stream(model, opening, { sessionId: "pi-test" });
+			await h.dispatched();
+			h.fail(abortError());
+			expectAbort(await drain(writer), { cause: "other" });
 		} finally { await h.runtime.close(); }
 	});
 });

@@ -59,9 +59,6 @@ const MAX_PENDING_PI_TOOLS = 32;
 const MAX_BUFFERED_ACTIVITY_CHARS = 64 * 1024;
 const MAX_BUFFERED_ACTIVITY_ENTRIES = 1_024;
 
-// Causes noted on a thrown value where a request is aborted without cancelPrompt.
-const notedAbortCauses = new WeakMap<object, AbortCause>();
-
 type AntigravityModel = Model<"antigravity-acp">;
 export type AntigravityStreamOptions = SimpleStreamOptions & { ownedAssertLive?: () => void };
 
@@ -117,12 +114,22 @@ interface ActivePrompt {
 	bufferedChars: number;
 	/** Set once, when the prompt enters cancelling. */
 	cancelReason: string | undefined;
-	/** Diagnostics only: set once, together with cancelReason. */
-	abort?: AbortDiagnostics;
+	/** Diagnostics only: the record of the call that started this prompt. */
+	abort: AbortRecord;
 	/** Diagnostics only: the last Pi tool result handed to the MCP bridge. */
 	delivery?: ToolDelivery;
 	/** Resolves when the ACP prompt has ended, however it ended. */
 	settled: Promise<void>;
+}
+
+/**
+ * Diagnostics only: the one place an abort cause is recorded, at the moment it is decided. Each Pi
+ * call has one, which becomes its prompt's. The first decision stays.
+ */
+interface AbortRecord {
+	cause?: AbortCause;
+	/** A cancellation's own snapshot, possibly empty. Without one, the report takes it. */
+	delivery?: Pick<AbortDiagnostics, "toolResultDelivery">;
 }
 
 type ToolDelivery = Omit<NonNullable<AbortDiagnostics["toolResultDelivery"]>, "msSinceSent"> & { sentAt: number };
@@ -254,10 +261,12 @@ export class AntigravityRuntime {
 			writer.fail(new AntigravityAcpError("auth", "This provider requires subscription OAuth; API keys are disabled"));
 			return writer;
 		}
-		const guarded = noteGuardFailures(options);
-		void withOwnedDispatchGuard(guarded.ownedAssertLive, () => this.runQueued(model, context, guarded, writer)).catch((error: unknown) => {
+		const call: AbortRecord = {};
+		const guard = options.ownedAssertLive;
+		const dispatchGuard = guard && (() => checkLive(call, guard, options.signal));
+		void withOwnedDispatchGuard(dispatchGuard, () => this.runQueued(model, context, options, writer, call)).catch((error: unknown) => {
 			const aborted = options.signal?.aborted === true || isAbort(error);
-			writer.fail(error, aborted, aborted ? abortDiagnostics(undefined, error, options.signal) : undefined);
+			writer.fail(error, aborted, aborted ? abortDiagnostics(call, undefined, options.signal) : undefined);
 		});
 		return writer;
 	}
@@ -443,11 +452,13 @@ export class AntigravityRuntime {
 		context: Context,
 		options: AntigravityStreamOptions,
 		writer: PiEventWriter,
+		call: AbortRecord,
 	): Promise<void> {
+		const assertLive = () => checkLive(call, () => options.ownedAssertLive?.(), options.signal);
 		this.assertActive();
-		options.ownedAssertLive?.();
+		assertLive();
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
-		options.ownedAssertLive?.();
+		assertLive();
 		const persistent = Boolean(options.sessionId);
 		const key = options.sessionId
 			? `sid:${options.sessionId}`
@@ -455,7 +466,7 @@ export class AntigravityRuntime {
 		const tools = context.tools ?? [];
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
 		let binding = await this.getBinding(key, model, acpModelId, options.apiKey, tools, options.signal);
-		options.ownedAssertLive?.();
+		assertLive();
 
 		// A Pi turn that arrives while a prompt waits for tool results is either that prompt's
 		// returning turn, which re-attaches to it, or it ends the prompt. It never queues behind a
@@ -471,10 +482,13 @@ export class AntigravityRuntime {
 				options.signal?.aborted !== true
 			) {
 				try {
-					this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive);
+					this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive, call, options.signal);
 				} catch (error) {
-					// Record here, where the prompt's delivery state is at hand; stream() cannot reach it.
-					if (isAbort(error)) writer.fail(error, true, abortDiagnostics(waiting, error, options.signal));
+					// Report here, where the prompt's delivery state is at hand; stream() cannot reach it.
+					// A refused turn can leave the prompt waiting, so its refusal stays on this call's
+					// record; an earlier decision about the prompt still comes first.
+					const record = waiting.abort.cause ? waiting.abort : call;
+					if (isAbort(error)) writer.fail(error, true, abortDiagnostics(record, waiting.delivery, options.signal));
 					throw error;
 				}
 				await this.awaitPrompt(binding, waiting, options.signal);
@@ -489,7 +503,7 @@ export class AntigravityRuntime {
 		let release!: () => void;
 		const fingerprint = piToolFingerprint(tools);
 		for (;;) {
-			options.ownedAssertLive?.();
+			assertLive();
 			const previous = binding.queue;
 			binding.queue = new Promise<void>(resolve => { release = resolve; });
 			const stillWaiting = () => {
@@ -502,7 +516,7 @@ export class AntigravityRuntime {
 			try {
 				this.assertActive();
 				options.signal?.throwIfAborted();
-				options.ownedAssertLive?.();
+				assertLive();
 				if (binding.retirement) await binding.retirement;
 				const registered = !binding.retirement && this.resolvedBindings.has(binding) && binding.connection.process.alive;
 				const matches = context.messages.length >= binding.messageCount &&
@@ -525,7 +539,7 @@ export class AntigravityRuntime {
 		let onAbort: (() => void) | undefined;
 		try {
 			if (binding.modelId !== acpModelId) {
-				options.ownedAssertLive?.();
+				assertLive();
 				await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
 				binding.modelId = acpModelId;
 				// The reported window belonged to the previous model. Keep its resident usage, as
@@ -584,7 +598,7 @@ export class AntigravityRuntime {
 			// Enforced on what is finally sent, so nothing added or rewritten above escapes it.
 			assertPromptFits(parts.prompt, { ...budget, reservedTextBytes: 0 });
 			if (options.signal?.aborted) throw abortError();
-			options.ownedAssertLive?.();
+			assertLive();
 			const started: ActivePrompt = {
 				phase: "attached",
 				...(options.ownedAssertLive ? {ownedAssertLive: options.ownedAssertLive} : {}),
@@ -597,6 +611,7 @@ export class AntigravityRuntime {
 				buffered: [],
 				bufferedChars: 0,
 				cancelReason: undefined,
+				abort: call,
 				settled: new Promise<void>((resolve) => {
 					settle = resolve;
 				}),
@@ -610,7 +625,7 @@ export class AntigravityRuntime {
 				if (started.writer === writer) this.cancelPrompt(owner, started, "caller-signal", "The Pi request was aborted");
 			};
 			options.signal?.addEventListener("abort", onAbort, { once: true });
-			options.ownedAssertLive?.();
+			assertLive();
 			// Charged as the frame is handed to the agent, past every local guard: a report received while the
 			// request still waits to be written does not cover it, and one never written never enters context.
 			const sent = { bytes: promptTextBytes(parts.prompt), images: promptImageCount(parts.prompt) };
@@ -637,7 +652,8 @@ export class AntigravityRuntime {
 			this.persistBinding(binding);
 			switch (response.stopReason) {
 				case "cancelled":
-					throw abortedBy("provider-cancelled");
+					decideAbort(started.abort, "provider-cancelled");
+					throw abortError();
 				case "max_tokens":
 				case "max_turn_requests":
 					activeWriter.done("length");
@@ -658,7 +674,7 @@ export class AntigravityRuntime {
 			const failed = prompt?.writer ?? writer;
 			// This call's signal speaks only for its own turn, not for a later one of the same prompt.
 			const signal = failed === writer ? options.signal : undefined;
-			failed.fail(failure, isAbort(failure), isAbort(failure) ? abortDiagnostics(prompt, failure, signal, acpStopReason) : undefined);
+			failed.fail(failure, isAbort(failure), isAbort(failure) ? abortDiagnostics(call, prompt?.delivery, signal, acpStopReason) : undefined);
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
 		} finally {
@@ -714,11 +730,16 @@ export class AntigravityRuntime {
 		writer: PiEventWriter,
 		context: Context,
 		returned: ReturnedResult[],
-		assertLive?: () => void,
+		assertLive: (() => void) | undefined,
+		call: AbortRecord,
+		signal: AbortSignal | undefined,
 	): void {
 		const results = returned.map(({ pending, message }) => ({ pending, result: toMcpToolResult(message) }));
-		assertLive?.();
-		if (prompt.ownedAssertLive && !assertLive) throw abortedBy("binding-mismatch");
+		checkLive(call, assertLive, signal);
+		if (prompt.ownedAssertLive && !assertLive) {
+			decideAbort(call, "binding-mismatch");
+			throw abortError();
+		}
 		if (assertLive) { binding.owned = true; prompt.ownedAssertLive = assertLive; }
 		this.transition(prompt, "attached");
 		prompt.writer = writer;
@@ -740,7 +761,7 @@ export class AntigravityRuntime {
 		prompt.pendingDeliveries = assertLive ? results.length : 0;
 		if (held.length > 0) this.closeToolTurn(binding, prompt);
 		for (const { pending, result } of results) {
-			assertLive?.();
+			checkLive(call, assertLive, signal);
 			clearTimeout(pending.timer);
 			prompt.tools.delete(pending.invocation.id);
 			pending.settled = true;
@@ -783,7 +804,7 @@ export class AntigravityRuntime {
 		if (prompt.phase === "cancelling" || binding.prompt !== prompt) return;
 		this.transition(prompt, "cancelling");
 		prompt.cancelReason = reason;
-		prompt.abort = { cause, ...deliverySnapshot(prompt.delivery) };
+		decideAbort(prompt.abort, cause, deliverySnapshot(prompt.delivery));
 		// A tool error is itself a continuation. For owned turns, settle replies
 		// only after ACP has acknowledged the prompt ending or its process exited.
 		if (!prompt.ownedAssertLive) cancelPiTools(prompt, reason);
@@ -1098,15 +1119,36 @@ export class AntigravityRuntime {
 		return timer;
 	}
 
-	private receiptGuard(binding: Binding | undefined): (() => void) | undefined {
+	private receiptGuard(
+		binding: Binding | undefined,
+		refused?: (cause: "binding-mismatch" | "liveness-lost") => void,
+	): (() => void) | undefined {
 		if (!binding?.owned) return undefined;
 		const prompt = binding.prompt;
 		const writer = prompt?.writer;
 		const assertLive = prompt?.phase === "attached" ? prompt.ownedAssertLive : undefined;
 		return () => {
-			if (!prompt || !assertLive || binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") throw abortedBy("binding-mismatch");
-			assertLive();
+			if (!prompt || !assertLive || binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") {
+				refused?.("binding-mismatch");
+				throw abortError();
+			}
+			try {
+				assertLive();
+			} catch (error) {
+				refused?.("liveness-lost");
+				throw error;
+			}
 		};
+	}
+
+	/**
+	 * A refused permission reply closes the agent, which ends whichever prompt is running then, so
+	 * the cause is recorded on that prompt. A refusal by the MCP bridge ends nothing by itself.
+	 */
+	private permissionGuard(binding: Binding | undefined): (() => void) | undefined {
+		return this.receiptGuard(binding, (cause) => {
+			if (binding?.prompt) decideAbort(binding.prompt.abort, cause);
+		});
 	}
 
 	private requestPermission(
@@ -1119,7 +1161,7 @@ export class AntigravityRuntime {
 			request.sessionId !== binding.session.sessionId || !binding.bridge ||
 			!(binding.bridge.permitsAcpTool(request.toolCall._meta) ||
 				(this.toolSchemaDir !== undefined && binding.bridge.permitsSchemaRead(request.toolCall, this.toolSchemaDir)))) {
-			return Promise.resolve(bindPermissionGuard({ outcome: { outcome: "cancelled" } }, this.receiptGuard(binding)));
+			return Promise.resolve(bindPermissionGuard({ outcome: { outcome: "cancelled" } }, this.permissionGuard(binding)));
 		}
 		// Permission here only admits a call into our authenticated MCP bridge.
 		// Pi retains authority to execute and approve the actual supplied tool.
@@ -1127,7 +1169,7 @@ export class AntigravityRuntime {
 		const decision: RequestPermissionResponse = once
 			? { outcome: { outcome: "selected", optionId: once.optionId } }
 			: { outcome: { outcome: "cancelled" } };
-		return Promise.resolve(bindPermissionGuard(decision, this.receiptGuard(binding)));
+		return Promise.resolve(bindPermissionGuard(decision, this.permissionGuard(binding)));
 	}
 
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
@@ -1403,30 +1445,21 @@ async function raceAuthentication<T>(
 	]);
 }
 
-/** Records the first cause seen for a thrown value and returns the value unchanged. */
-function noteAbortCause<T>(error: T, cause: AbortCause): T {
-	if (error !== null && typeof error === "object" && !notedAbortCauses.has(error)) notedAbortCauses.set(error, cause);
-	return error;
+function decideAbort(record: AbortRecord, cause: AbortCause, delivery?: AbortRecord["delivery"]): void {
+	if (record.cause !== undefined) return;
+	record.cause = cause;
+	if (delivery) record.delivery = delivery;
 }
 
-function abortedBy(cause: AbortCause): AntigravityAcpError {
-	return noteAbortCause(abortError(), cause);
-}
-
-/** The same options, with whatever the ownership guard throws noted as lost liveness. */
-function noteGuardFailures(options: AntigravityStreamOptions): AntigravityStreamOptions {
-	const assertLive = options.ownedAssertLive;
-	if (!assertLive) return options;
-	return {
-		...options,
-		ownedAssertLive: () => {
-			try {
-				assertLive.call(options);
-			} catch (error) {
-				throw noteAbortCause(error, "liveness-lost");
-			}
-		},
-	};
+/** Runs an ownership guard, recording a refusal as it happens. What it throws passes through. */
+function checkLive(record: AbortRecord, guard: (() => void) | undefined, signal: AbortSignal | undefined): void {
+	try {
+		guard?.();
+	} catch (error) {
+		// A signal that has already fired was decided first.
+		decideAbort(record, signal?.aborted ? "caller-signal" : "liveness-lost");
+		throw error;
+	}
 }
 
 function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnostics, "toolResultDelivery"> {
@@ -1435,19 +1468,18 @@ function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnos
 	return { toolResultDelivery: { ...fields, msSinceSent: Math.round(performance.now() - sentAt) } };
 }
 
-/** The cause cancelPrompt decided first; otherwise what the error or this turn's signal shows. */
+/** The recorded cause; with none, what this turn's signal shows. */
 function abortDiagnostics(
-	prompt: ActivePrompt | undefined,
-	error: unknown,
+	record: AbortRecord,
+	delivery: ToolDelivery | undefined,
 	signal: AbortSignal | undefined,
 	stopReason?: string,
 ): AbortDiagnostics {
-	const decided = prompt?.abort ?? {
-		cause: (error !== null && typeof error === "object" ? notedAbortCauses.get(error) : undefined) ??
-			(signal?.aborted ? "caller-signal" : "other"),
-		...deliverySnapshot(prompt?.delivery),
+	return {
+		cause: record.cause ?? (signal?.aborted ? "caller-signal" : "other"),
+		...(record.delivery ?? deliverySnapshot(delivery)),
+		...(stopReason === undefined ? {} : { acpStopReason: closedStopReason(stopReason) }),
 	};
-	return { ...decided, ...(stopReason === undefined ? {} : { acpStopReason: closedStopReason(stopReason) }) };
 }
 
 // The agent's value is untrusted text, so only the protocol's own values are kept.

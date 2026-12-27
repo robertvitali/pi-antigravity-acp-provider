@@ -29,7 +29,7 @@ export interface AbortDiagnostics {
 	cause: AbortCause;
 	/** Present once the ACP prompt has been answered. */
 	acpStopReason?: "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "other";
-	/** The prompt's last Pi tool result, as it stood when the cause was recorded. */
+	/** The prompt's last Pi tool result, as it stood when a cancellation was decided, otherwise at the report. */
 	toolResultDelivery?: {
 		/** `untracked`: handed to the bridge by a prompt without an ownership guard, which reports no outcome. */
 		state: "pending" | "delivered" | "failed" | "untracked";
