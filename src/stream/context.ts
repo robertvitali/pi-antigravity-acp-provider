@@ -19,6 +19,13 @@ const CONTINUATION_LABEL =
 const WARM_CONTINUATION =
 	"Continue the current Pi user request already given in this session. Incorporate the latest tool results without repeating completed tool actions.";
 const TRUNCATED_LABEL_SUFFIX = " [truncated]";
+// Copy of COMPACTION_SUMMARY_PREFIX in pi-coding-agent's core/messages.js, which Pi's main index
+// does not export.
+const COMPACTION_SUMMARY_PREFIX =
+	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const SUMMARY_LABEL = "## Pi compaction summary (earlier conversation)";
+const SUMMARY_CONTINUATION =
+	"Continue the current task from the Pi compaction summary and any later messages and tool results. Do not repeat completed tool actions.";
 const IMAGE_OMITTED = "[image omitted]";
 // Every standard line terminator a model may render as a break, so labels stay single lines.
 const LINE_BREAKS = /[\r\n\v\f\u0085\u2028\u2029]+/gu;
@@ -36,6 +43,8 @@ interface HistoryEntry {
 	/** Part of the trailing tool turn: its label (tool name, call id) must survive truncation. */
 	pinned?: boolean;
 	toolResult?: boolean;
+	/** Pi's compaction summary: kept ahead of newer messages, and cut at its end rather than its start. */
+	summary?: boolean;
 }
 
 /**
@@ -43,7 +52,8 @@ interface HistoryEntry {
  * budgets (see budget.ts). The text of the whole request (instructions, history, labels and the
  * current user text, plus any text the caller reserves) fits the per-request transport budget and the
  * model-window budget, measured in UTF-8 bytes, or this throws. Mandatory content (instructions, the
- * current request, the labels of the trailing tool turn) is never truncated; older history is.
+ * current request, the labels of the trailing tool turn) is never truncated; older history is. A
+ * compaction summary outranks the rest of the history and is never taken for the current request.
  */
 export function buildPromptParts(
 	context: Context,
@@ -58,12 +68,16 @@ export function buildPromptParts(
 		throw new AntigravityAcpError("invalid_input", "Latest Antigravity ACP input is not a user message");
 	}
 
+	// With no user message kept after a compaction, the summary is the only "user" message. It is
+	// context, so a fixed instruction takes the place of the request.
+	const summaryIsLatest = compactionSummary(latest, latestIndex) !== undefined;
+	const requestIndex = summaryIsLatest ? -1 : latestIndex;
 	const hasTrailingResults = latestIndex < context.messages.length - 1;
 	if (!fresh && ((hasTrailingResults && unseenStart === undefined) ||
 		(unseenStart !== undefined && (!Number.isSafeInteger(unseenStart) || unseenStart < 0 || unseenStart > context.messages.length)))) {
 		throw new AntigravityAcpError("invalid_input", "Warm Pi context has an invalid unseen boundary");
 	}
-	const historyEnd = hasTrailingResults ? context.messages.length : latestIndex;
+	const historyEnd = hasTrailingResults || summaryIsLatest ? context.messages.length : latestIndex;
 	const pinStart = hasTrailingResults ? trailingTurnStart(context.messages, latestIndex) : historyEnd;
 
 	// A warm tool loop whose session already received the request (the unseen range starts after it)
@@ -75,7 +89,9 @@ export function buildPromptParts(
 	// Otherwise the active user request travels as the explicit user turn, never only inside the
 	// untrusted (and possibly truncated) history, even when trailing tool results force a continuation.
 	const tail: ContentBlock[] = [];
-	if (requestSeen) {
+	if (summaryIsLatest) {
+		tail.push({ type: "text", text: SUMMARY_CONTINUATION });
+	} else if (requestSeen) {
 		tail.push({ type: "text", text: WARM_CONTINUATION });
 	} else {
 		if (hasTrailingResults) tail.push({ type: "text", text: CONTINUATION_LABEL });
@@ -102,7 +118,7 @@ export function buildPromptParts(
 	if (fresh) {
 		const reconstruction = buildReconstruction(
 			context,
-			historyEntries(context.messages, 0, historyEnd, latestIndex, pinStart),
+			historyEntries(context.messages, 0, historyEnd, requestIndex, pinStart),
 			room,
 		);
 		if (reconstruction) {
@@ -118,7 +134,7 @@ export function buildPromptParts(
 	} else if (unseenStart !== undefined && unseenStart >= 0 && unseenStart < historyEnd) {
 		const delta = boundedSection(
 			DELTA_HEADING,
-			historyEntries(context.messages, unseenStart, historyEnd, latestIndex, pinStart),
+			historyEntries(context.messages, unseenStart, historyEnd, requestIndex, pinStart),
 			room,
 		);
 		if (delta) {
@@ -154,8 +170,9 @@ function buildReconstruction(context: Context, history: HistoryEntry[], room: nu
 /**
  * Renders a labelled untrusted section of at most `budget` UTF-8 bytes. Pinned entries (the trailing
  * tool turn) always keep their labels, so the trailing results stay paired with the calls (name and
- * id) that produced them; their bodies are truncated before older entries are kept. Older entries are
- * dropped oldest first. Throws when even the pinned labels cannot fit, rather than pretending continuity.
+ * id) that produced them; their bodies are truncated before older entries are kept. A compaction summary
+ * (always the first entry) comes next, then older entries, dropped oldest first. Throws when even the
+ * pinned labels cannot fit, rather than pretending continuity.
  */
 function boundedSection(heading: string, entries: HistoryEntry[], budget: number): string {
 	if (entries.length === 0) return "";
@@ -170,6 +187,8 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 		used += ENTRY_SEPARATOR.length + b(text);
 	}
 	if (full.length === entries.length + 1) return full.join(ENTRY_SEPARATOR);
+	const summary = entries[0]?.summary ? entries[0] : undefined;
+	const olderStart = summary ? 1 : 0;
 	const prefix = `${heading}${ENTRY_SEPARATOR}${TRUNCATION_MARKER}`;
 	const firstPinned = entries.findIndex((entry) => entry.pinned);
 	const pinnedStart = firstPinned < 0 ? entries.length : firstPinned;
@@ -194,6 +213,11 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 		rendered[index] = fitEntry(entry, prior + allowance);
 		return b(rendered[index]!) - prior;
 	};
+	// The trailing turn may use whatever the summary leaves, and never less than half of the room, so a
+	// huge summary cannot take away the results the model just asked for.
+	const wanted = summary ? b(renderEntry(summary)) + ENTRY_SEPARATOR.length : 0;
+	const held = Math.min(wanted, Math.ceil(remaining / 2));
+	remaining -= held;
 	// Tool-call arguments and assistant text get at most half of the room so a huge call cannot
 	// crowd out its result; tool results then take what is left, newest first.
 	const newestFirst = pinned.map((_, index) => index).reverse();
@@ -207,9 +231,19 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 	for (const index of newestFirst) {
 		if (pinned[index]!.toolResult) remaining -= grow(index, remaining);
 	}
+	remaining += held;
+
+	let keptSummary: string | undefined;
+	if (summary) {
+		const fit = fitEntry(summary, remaining - ENTRY_SEPARATOR.length);
+		if (b(fit) + ENTRY_SEPARATOR.length <= remaining) {
+			keptSummary = fit;
+			remaining -= b(fit) + ENTRY_SEPARATOR.length;
+		}
+	}
 
 	const older: string[] = [];
-	for (let index = pinnedStart - 1; index >= 0; index -= 1) {
+	for (let index = pinnedStart - 1; index >= olderStart; index -= 1) {
 		const entry = entries[index]!;
 		const available = remaining - ENTRY_SEPARATOR.length;
 		if (b(entry.label) > available) break;
@@ -219,7 +253,16 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 		remaining -= b(fit) + ENTRY_SEPARATOR.length;
 		if (b(entry.body ?? "") + b(entry.label) > available) break;
 	}
-	return [prefix, ...older.reverse(), ...rendered].join(ENTRY_SEPARATOR);
+	// The marker stands where messages were omitted, after the summary. A summary that is the only
+	// entry and merely cut is already marked by its own label.
+	const marked = keptSummary === undefined || entries.length > 1;
+	return [
+		heading,
+		...(keptSummary === undefined ? [] : [keptSummary]),
+		...(marked ? [TRUNCATION_MARKER] : []),
+		...older.reverse(),
+		...rendered,
+	].join(ENTRY_SEPARATOR);
 }
 
 /** The smallest rendering of an entry: its label with an empty (truncated) body. */
@@ -246,8 +289,8 @@ function fitEntry(entry: HistoryEntry, budget: number): string {
 	let lo = 1, hi = Math.min(room, bytes.length - 1);
 	while (lo <= hi) {
 		const n = lo + Math.floor((hi - lo) / 2);
-		const kept = tailBytes(bytes, n);
-		// Too few bytes to hold even one whole character: a larger tail is needed.
+		const kept = entry.summary ? headBytes(bytes, n) : tailBytes(bytes, n);
+		// Too few bytes to hold even one whole character: more are needed.
 		if (kept === "") { lo = n + 1; continue; }
 		const text = renderEntry(entry, kept);
 		if (b(text) <= budget) { best = text; lo = n + 1; }
@@ -277,6 +320,13 @@ function tailBytes(bytes: Buffer, length: number): string {
 	return bytes.subarray(start).toString("utf8");
 }
 
+/** The first at most `length` bytes of the UTF-8 `bytes`, never ending inside a multi-byte sequence. */
+function headBytes(bytes: Buffer, length: number): string {
+	let end = Math.min(length, bytes.length);
+	while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+	return bytes.subarray(0, end).toString("utf8");
+}
+
 function fenceFor(text: string): string {
 	let longest = 0;
 	for (const match of text.matchAll(/`+/gu)) longest = Math.max(longest, match[0].length);
@@ -294,7 +344,10 @@ function historyEntries(
 	for (let index = start; index < end; index += 1) {
 		const message = messages[index];
 		if (!message) continue;
-		const formatted = index === currentIndex ? [{ label: CURRENT_REQUEST_PLACEHOLDER }] : formatMessage(message);
+		const summary = compactionSummary(message, index);
+		const formatted = index === currentIndex
+			? [{ label: CURRENT_REQUEST_PLACEHOLDER }]
+			: summary === undefined ? formatMessage(message) : [{ label: SUMMARY_LABEL, body: summary, summary: true }];
 		for (const entry of formatted) entries.push(index >= pinStart ? { ...entry, pinned: true } : entry);
 	}
 	return entries;
@@ -306,6 +359,21 @@ function trailingTurnStart(messages: Message[], latestIndex: number): number {
 		if (messages[index]?.role === "assistant") return index;
 	}
 	return latestIndex + 1;
+}
+
+/**
+ * The text of Pi's compaction summary, if `message` is it. Pi puts the newest compaction entry first
+ * in its context (buildContextEntries in core/session-manager.js), so only the first message can be
+ * the summary; the same text anywhere later is something the user wrote. Branch summaries have another
+ * prefix and are ordinary messages here.
+ */
+function compactionSummary(message: Message, index: number): string | undefined {
+	if (index !== 0 || message.role !== "user") return undefined;
+	// Pi sends it as a single text block.
+	const { content } = message;
+	if (typeof content !== "string" && (content.length !== 1 || content[0]?.type !== "text")) return undefined;
+	const text = contentText(content);
+	return text.startsWith(COMPACTION_SUMMARY_PREFIX) ? text : undefined;
 }
 
 function findLatestUserIndex(messages: Message[]): number {

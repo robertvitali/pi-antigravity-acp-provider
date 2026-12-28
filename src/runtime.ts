@@ -273,12 +273,15 @@ export class AntigravityRuntime {
 		const call: AbortRecord = {};
 		const guard = options.ownedAssertLive;
 		const dispatchGuard = guard && (() => checkLive(call, guard));
-		void withOwnedDispatchGuard(dispatchGuard, () => this.runQueued(model, context, options, writer, call)).catch((error: unknown) => {
+		let oneOff: Binding | undefined;
+		const holdOneOff = (binding: Binding): void => { oneOff = binding; };
+		void withOwnedDispatchGuard(dispatchGuard, () => this.runQueued(model, context, options, writer, call, holdOneOff)).catch((error: unknown) => {
 			// Classified in argument position, so `fail` is looked up first, as before.
 			let signalled = false;
 			let aborted = false;
 			writer.fail(error, (aborted = (signalled = options.signal?.aborted === true) || isAbort(error)), aborted ? attempt(() => abortDiagnostics(call, signalled)) : undefined);
-		});
+		// After the report, so closing a one-off agent never replaces why its request failed.
+		}).finally(() => this.closeOneOff(oneOff, writer));
 		return writer;
 	}
 
@@ -458,25 +461,39 @@ export class AntigravityRuntime {
 		);
 	}
 
+	/**
+	 * A one-off request keeps nothing: its agent and MCP bridge are closed however it ends, also when it
+	 * fails before it prompts. Not while another turn of the same one-off is attached to the agent.
+	 */
+	private async closeOneOff(binding: Binding | undefined, writer: PiEventWriter): Promise<void> {
+		if (!binding || (binding.prompt?.phase === "attached" && binding.prompt.writer !== writer)) return;
+		// The request is already reported. A failed cleanup leaves the binding retired, so never reused.
+		await this.dropBinding(binding.key, binding).catch(() => undefined);
+	}
+
 	private async runQueued(
 		model: AntigravityModel,
 		context: Context,
 		options: AntigravityStreamOptions,
 		writer: PiEventWriter,
 		call: AbortRecord,
+		holdOneOff: (binding: Binding) => void,
 	): Promise<void> {
 		const assertLive = () => checkLive(call, () => options.ownedAssertLive?.());
 		this.assertActive();
 		assertLive();
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		assertLive();
-		const persistent = Boolean(options.sessionId);
-		const key = options.sessionId
+		// Pi's summary requests use cacheRetention "none" and a routing ID of their own; keeping their
+		// agents would leave one process per summary. Idea from zacbemis/pi-antigravity-acp-provider.
+		const persistent = Boolean(options.sessionId) && options.cacheRetention !== "none";
+		const key = persistent
 			? `sid:${options.sessionId}`
 			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
 		const tools = context.tools ?? [];
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
 		let binding = await this.getBinding(key, model, acpModelId, options.apiKey, tools, options.signal);
+		if (!persistent) holdOneOff(binding);
 		assertLive();
 
 		// A Pi turn that arrives while a prompt waits for tool results is either that prompt's
@@ -532,6 +549,7 @@ export class AntigravityRuntime {
 				if (!acquired) release();
 			}
 			binding = await this.getBinding(key, model, acpModelId, options.apiKey, tools, options.signal);
+			if (!persistent) holdOneOff(binding);
 		}
 		let prompt: ActivePrompt | undefined;
 		let charge: PromptCharge | undefined;
@@ -708,6 +726,7 @@ export class AntigravityRuntime {
 				settle?.();
 				release();
 			}
+			// Here, not only in closeOneOff: retirement must begin before a queued turn can take the slot.
 			if (!persistent) await this.dropBinding(key, binding);
 		}
 	}
@@ -876,9 +895,10 @@ export class AntigravityRuntime {
 		}
 	}
 
+	/** For one-off requests, which only ever resume another one-off: never a session's binding. */
 	private findContinuationKey(context: Context): string | undefined {
 		for (const binding of this.resolvedBindings) {
-			if (binding.prompt?.phase === "detached" && returningTurn(binding.prompt, context)) return binding.key;
+			if (!binding.piSessionId && binding.prompt?.phase === "detached" && returningTurn(binding.prompt, context)) return binding.key;
 		}
 		return undefined;
 	}
