@@ -24,6 +24,8 @@ const TRUNCATED_LABEL_SUFFIX = " [truncated]";
 const COMPACTION_SUMMARY_PREFIX =
 	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const SUMMARY_LABEL = "## Pi compaction summary (earlier conversation)";
+// The least of its own text, after Pi's preamble, for which a cut summary may take room from the trailing results.
+const MIN_SUMMARY_EXCERPT_BYTES = 200;
 const SUMMARY_CONTINUATION =
 	"Continue the current task from the Pi compaction summary and any later messages and tool results. Do not repeat completed tool actions.";
 const IMAGE_OMITTED = "[image omitted]";
@@ -215,8 +217,7 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 	};
 	// The trailing turn may use whatever the summary leaves, and never less than half of the room, so a
 	// huge summary cannot take away the results the model just asked for.
-	const wanted = summary ? b(renderEntry(summary)) + ENTRY_SEPARATOR.length : 0;
-	const held = Math.min(wanted, Math.ceil(remaining / 2));
+	const held = summary ? summaryReservation(summary, Math.ceil(remaining / 2)) : 0;
 	remaining -= held;
 	// Tool-call arguments and assistant text get at most half of the room so a huge call cannot
 	// crowd out its result; tool results then take what is left, newest first.
@@ -263,6 +264,17 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 		...older.reverse(),
 		...rendered,
 	].join(ENTRY_SEPARATOR);
+}
+
+/**
+ * The room kept from the trailing turn for the summary: all it needs, up to `share`. None when `share`
+ * holds only its label or a few characters; the summary then takes just what the trailing turn leaves.
+ */
+function summaryReservation(summary: HistoryEntry, share: number): number {
+	const wanted = b(renderEntry(summary)) + ENTRY_SEPARATOR.length;
+	if (wanted <= share) return wanted;
+	const excerpt = headBytes(Buffer.from(summary.body!, "utf8"), COMPACTION_SUMMARY_PREFIX.length + MIN_SUMMARY_EXCERPT_BYTES);
+	return b(renderEntry(summary, excerpt)) + ENTRY_SEPARATOR.length <= share ? share : 0;
 }
 
 /** The smallest rendering of an entry: its label with an empty (truncated) body. */

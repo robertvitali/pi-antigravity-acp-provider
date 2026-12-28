@@ -36,7 +36,7 @@ const drain = async (writer: ReturnType<AntigravityRuntime["stream"]>) => {
 interface AgentTurn {
 	text: string;
 	blocks: any[];
-	callTool: () => Promise<string>;
+	callTool: (id?: string) => Promise<string>;
 	say: (text: string) => void;
 	cancelled: Promise<void>;
 }
@@ -101,9 +101,9 @@ function harness(options: {
 				const turn: AgentTurn = {
 					text: request.prompt.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n"),
 					blocks: request.prompt,
-					callTool: async () => {
+					callTool: async (id = "call-1") => {
 						const onCall = (bridge as unknown as { options: { onCall: (call: PiToolInvocation) => Promise<{ content: Array<{ text: string }> }> } }).options.onCall;
-						return (await onCall({ id: "call-1", name: "echo", arguments: { text: "from agent" } })).content[0]!.text;
+						return (await onCall({ id, name: "echo", arguments: { text: "from agent" } })).content[0]!.text;
 					},
 					say: (text) => { void params.handlers!.onUpdate!({ sessionId: "fake-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } }); },
 					cancelled,
@@ -278,6 +278,83 @@ describe("one-off requests", () => {
 			expect((await kept).content).toEqual([{ type: "text", text: "echo result" }]);
 			await h.closed();
 		} finally { release(); await h.runtime.close(); }
+	});
+
+	// Calls a second tool while Pi runs the first, so the turn that attaches closes another tool turn at once.
+	async function twoToolCalls(streamOptions: AntigravityStreamOptions) {
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const h = harness({ agent: async ({ callTool, say }) => {
+			const one = callTool("call-1");
+			await gate;
+			const two = callTool("call-2");
+			say(`done:${await one}|${await two}`);
+			return { stopReason: "end_turn" };
+		} });
+		const first = await h.toolTurn("use bridge", streamOptions);
+		release();
+		await vi.waitFor(async () => expect((await h.runtime.snapshot()).processes[0]?.waitingForTools).toBe(2));
+		const messages = [...first.messages, first.message, first.result("r1")];
+		/** A returning turn that loses liveness right after it has found the waiting prompt. */
+		const failing = () => {
+			let checks = 0;
+			return h.turn(messages, { ...streamOptions, ownedAssertLive: () => { if (++checks >= 3) throw new Error("caller gone"); } }, { tools });
+		};
+		return { h, messages, failing };
+	}
+
+	it.each(both.flatMap(([name, streamOptions]) => [[name, "after", streamOptions], [name, "before", streamOptions]] as const))(
+		"does not close an agent that another turn took over and left waiting (%s, failing turn started %s it)",
+		async (_name, order, streamOptions) => {
+			const { h, messages, failing } = await twoToolCalls(streamOptions);
+			try {
+				const winning = () => h.turn(messages, streamOptions, { tools });
+				const [kept, refused] = order === "after"
+					? await Promise.all([winning(), failing()])
+					: await Promise.all([failing(), winning()]).then(([lost, won]) => [won, lost] as const);
+				expect(refused.errorMessage).toContain("caller gone");
+				expect(kept.stopReason).toBe("toolUse");
+				expect(h.open()).toBe(1);
+				const call = kept.content.find((block) => block.type === "toolCall");
+				if (call?.type !== "toolCall") throw new Error("missing second tool call");
+				const result: Message = { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "r2" }], isError: false, timestamp: 3 };
+				const next = await h.turn([...messages, kept, result], streamOptions, { tools });
+				expect(next.content).toEqual([{ type: "text", text: "done:r1|r2" }]);
+				expect(h.processes).toHaveLength(1);
+				await h.closed();
+			} finally { await h.runtime.close(); }
+		},
+	);
+
+	it.each(both)("closes the process when every returning turn fails (%s)", async (_name, streamOptions) => {
+		const { h, failing } = await twoToolCalls(streamOptions);
+		try {
+			for (const message of await Promise.all([failing(), failing()])) expect(message.errorMessage).toContain("caller gone");
+			await h.closed();
+			expect(h.processes).toHaveLength(1);
+		} finally { await h.runtime.close(); }
+	});
+
+	it.each([
+		["another session ID", oneOff, { sessionId: "summary-2", cacheRetention: "none" }],
+		["a session ID while the waiting one has none", {}, oneOff],
+		["no session ID while the waiting one has one", oneOff, {}],
+	] as const)("never resumes or cancels another one-off's waiting prompt (%s)", async (_name, waiting, other) => {
+		const { store, save } = memoryStore();
+		const h = harness({ store });
+		try {
+			const first = await h.toolTurn("use bridge", waiting);
+			const stranger = await h.turn([...first.messages, first.message, first.result("late-result")], other, { tools });
+			expect(stranger.content).toEqual([{ type: "text", text: "late result delivered" }]);
+			await vi.waitFor(() => expect(h.processes.map((process) => process.alive)).toEqual([true, false]));
+			expect((await h.runtime.snapshot()).processes[0]?.waitingForTools).toBe(1);
+			// Its own returning turn still resumes it.
+			const own = await h.turn([...first.messages, first.message, first.result("echo result")], waiting, { tools });
+			expect(own.content).toEqual([{ type: "text", text: "echo result" }]);
+			expect(h.processes).toHaveLength(2);
+			expect(save).not.toHaveBeenCalled();
+			await h.closed();
+		} finally { await h.runtime.close(); }
 	});
 
 	it("reports why a returning turn failed, not the close that follows it", async () => {

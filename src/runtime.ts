@@ -161,6 +161,8 @@ interface Binding {
 	bridge: PiMcpBridge | undefined;
 	toolFingerprint: string;
 	piSessionId: string | undefined;
+	/** One-off bindings only: the request's session ID, for matching its returning turns. Never saved. */
+	routingSessionId?: string | undefined;
 	owned?: boolean;
 	/** A retiring binding cannot serve another turn, even when cleanup failed. */
 	retirement?: Promise<void>;
@@ -274,14 +276,15 @@ export class AntigravityRuntime {
 		const guard = options.ownedAssertLive;
 		const dispatchGuard = guard && (() => checkLive(call, guard));
 		let oneOff: Binding | undefined;
-		const holdOneOff = (binding: Binding): void => { oneOff = binding; };
+		let foundWriter: PiEventWriter | undefined;
+		const holdOneOff = (binding: Binding, found: PiEventWriter | undefined): void => { oneOff = binding; foundWriter = found; };
 		void withOwnedDispatchGuard(dispatchGuard, () => this.runQueued(model, context, options, writer, call, holdOneOff)).catch((error: unknown) => {
 			// Classified in argument position, so `fail` is looked up first, as before.
 			let signalled = false;
 			let aborted = false;
 			writer.fail(error, (aborted = (signalled = options.signal?.aborted === true) || isAbort(error)), aborted ? attempt(() => abortDiagnostics(call, signalled)) : undefined);
 		// After the report, so closing a one-off agent never replaces why its request failed.
-		}).finally(() => this.closeOneOff(oneOff, writer));
+		}).finally(() => this.closeOneOff(oneOff, writer, foundWriter));
 		return writer;
 	}
 
@@ -463,10 +466,13 @@ export class AntigravityRuntime {
 
 	/**
 	 * A one-off request keeps nothing: its agent and MCP bridge are closed however it ends, also when it
-	 * fails before it prompts. Not while another turn of the same one-off is attached to the agent.
+	 * fails before it prompts. Not once another turn has taken the prompt over since this turn found it,
+	 * even if it is detached again: the turn that started the prompt closes the agent when it ends.
 	 */
-	private async closeOneOff(binding: Binding | undefined, writer: PiEventWriter): Promise<void> {
-		if (!binding || (binding.prompt?.phase === "attached" && binding.prompt.writer !== writer)) return;
+	private async closeOneOff(binding: Binding | undefined, writer: PiEventWriter, foundWriter: PiEventWriter | undefined): Promise<void> {
+		// Every turn that takes a prompt over puts its own writer on it.
+		const holder = binding?.prompt?.writer;
+		if (!binding || (holder && holder !== writer && holder !== foundWriter)) return;
 		// The request is already reported. A failed cleanup leaves the binding retired, so never reused.
 		await this.dropBinding(binding.key, binding).catch(() => undefined);
 	}
@@ -477,7 +483,7 @@ export class AntigravityRuntime {
 		options: AntigravityStreamOptions,
 		writer: PiEventWriter,
 		call: AbortRecord,
-		holdOneOff: (binding: Binding) => void,
+		holdOneOff: (binding: Binding, found: PiEventWriter | undefined) => void,
 	): Promise<void> {
 		const assertLive = () => checkLive(call, () => options.ownedAssertLive?.());
 		this.assertActive();
@@ -486,14 +492,20 @@ export class AntigravityRuntime {
 		assertLive();
 		// Pi's summary requests use cacheRetention "none" and a routing ID of their own; keeping their
 		// agents would leave one process per summary. Idea from zacbemis/pi-antigravity-acp-provider.
-		const persistent = Boolean(options.sessionId) && options.cacheRetention !== "none";
-		const key = persistent
-			? `sid:${options.sessionId}`
-			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
+		const routingSessionId = options.sessionId || undefined;
+		const persistent = routingSessionId !== undefined && options.cacheRetention !== "none";
+		const found = persistent ? undefined : this.findContinuation(context, routingSessionId);
+		// Read before the next await, so that any turn taking the prompt over from here on is noticed.
+		const foundWriter = found?.prompt?.writer;
+		const key = persistent ? `sid:${options.sessionId}` : (found?.key ?? `ephemeral:${crypto.randomUUID()}`);
+		const hold = (held: Binding): void => {
+			held.routingSessionId = routingSessionId;
+			holdOneOff(held, foundWriter);
+		};
 		const tools = context.tools ?? [];
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
 		let binding = await this.getBinding(key, model, acpModelId, options.apiKey, tools, options.signal);
-		if (!persistent) holdOneOff(binding);
+		if (!persistent) hold(binding);
 		assertLive();
 
 		// A Pi turn that arrives while a prompt waits for tool results is either that prompt's
@@ -549,7 +561,7 @@ export class AntigravityRuntime {
 				if (!acquired) release();
 			}
 			binding = await this.getBinding(key, model, acpModelId, options.apiKey, tools, options.signal);
-			if (!persistent) holdOneOff(binding);
+			if (!persistent) hold(binding);
 		}
 		let prompt: ActivePrompt | undefined;
 		let charge: PromptCharge | undefined;
@@ -895,10 +907,14 @@ export class AntigravityRuntime {
 		}
 	}
 
-	/** For one-off requests, which only ever resume another one-off: never a session's binding. */
-	private findContinuationKey(context: Context): string | undefined {
+	/**
+	 * For one-off requests, which only ever resume another one-off with the same session ID (or, without
+	 * one, another without one): never a session's binding.
+	 */
+	private findContinuation(context: Context, routingSessionId: string | undefined): Binding | undefined {
 		for (const binding of this.resolvedBindings) {
-			if (!binding.piSessionId && binding.prompt?.phase === "detached" && returningTurn(binding.prompt, context)) return binding.key;
+			if (!binding.piSessionId && binding.routingSessionId === routingSessionId &&
+				binding.prompt?.phase === "detached" && returningTurn(binding.prompt, context)) return binding;
 		}
 		return undefined;
 	}

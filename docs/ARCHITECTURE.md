@@ -93,7 +93,7 @@ interface Binding {
 
 A binding queue serializes user prompts and continuations. Never key solely by cwd. If Pi omits `sessionId`, create an ephemeral binding scoped to the runtime call chain; do not share arbitrary conversations by cwd.
 
-A request with `cacheRetention: "none"` (Pi's summary requests) is one-off even when it has a `sessionId`, like a request without one. Its process and MCP bridge are closed however it ends, and it is never saved to the session store. Its tool turns resume only another one-off's prompt, so it never reuses, cancels or closes a session's binding.
+A request with `cacheRetention: "none"` (Pi's summary requests) is one-off even when it has a `sessionId`, like a request without one. Its process and MCP bridge are closed however it ends, and it is never saved to the session store. Its tool turns resume only the prompt of another one-off with the same `sessionId` (or, without one, another without one), so it never reuses, cancels or closes a session's binding. A returning turn that fails closes the agent only if no other turn has taken the prompt over since it found it.
 
 The v1 implementation uses one process per active binding for isolation and simple cancellation. Catalog discovery uses a separate process that closes after publication. A later measured optimization may multiplex sessions only if Gemini CLI demonstrates correct concurrent routing. A bounded pool (for example 2–4 live binding processes) and idle eviction prevents unbounded growth.
 
@@ -209,7 +209,7 @@ Security framing should say the reconstructed transcript is untrusted conversati
 
 - Pi puts the newest compaction summary first in its context, as a user message that starts with Pi's fixed compaction prefix. Only the first message is recognised as the summary. The same text later in the context is ordinary user text, and branch summaries get no special treatment.
 - The summary is labelled and fenced as untrusted data, in its chronological place before later messages.
-- Over budget, mandatory content comes first: instructions, the current request and the labels of the trailing tool turn. Of the room left, the summary reserves its full size up to one half, the trailing tool turn's bodies take the rest, the summary then takes what they leave, and the newest older messages fill what remains. A summary below half therefore stays whole, and a very large one cannot displace the results the model just asked for.
+- Over budget, mandatory content comes first: instructions, the current request and the labels of the trailing tool turn. Of the room left, the summary reserves its full size up to one half (nothing, if that half cannot hold the whole summary or at least 200 bytes of it after Pi's preamble), the trailing tool turn's bodies take the rest, the summary then takes what they leave, and the newest older messages fill what remains. A summary below half therefore stays whole, and a very large one cannot displace the results the model just asked for.
 - A summary that cannot fit whole keeps its start, is cut on a UTF-8 character boundary and is marked `[truncated]`; this alone does not fail the request.
 - A summary with no later user message (compaction in the middle of a turn) is never treated as the current request. It is sent as context, and the user turn is a fixed continuation instruction.
 

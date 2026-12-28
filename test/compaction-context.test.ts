@@ -158,6 +158,77 @@ describe("compaction summary in an over-budget fresh session", () => {
 	});
 });
 
+describe("compaction summary in a very small budget", () => {
+	/** The history and total text bytes of one request, or undefined when its mandatory content does not fit. */
+	function sized(messages: Message[], transportBytes: number) {
+		let prompt;
+		try {
+			({ prompt } = buildPromptParts({ messages }, true, undefined, { transportBytes }));
+		} catch {
+			return undefined;
+		}
+		const history = prompt.map((block) => (block.type === "resource" && "text" in block.resource ? block.resource.text : "")).join("");
+		const total = bytes(history) + prompt.reduce((sum, block) => sum + (block.type === "text" ? bytes(block.text) : 0), 0);
+		return { history, total };
+	}
+	const budgets = Array.from({ length: 3_600 }, (_, index) => 300 + index);
+	const trailing = (output: string) => [user("new"), call(), result(output)];
+	// The same request with ordinary older history in the summary's place: what the results get unhindered.
+	const unhindered = (output: string, budget: number) => sized([user("o".repeat(5_000)), ...trailing(output)], budget);
+	const resultRun = (history: string) => history.match(/r{2,}/gu)?.reduce((most, run) => Math.max(most, run.length), 0) ?? 0;
+
+	it.each(["RESULT_BODY_XYZ", "r".repeat(300)])("never costs a result that would fit whole (%#)", (output) => {
+		const lost: number[] = [];
+		for (const budget of budgets) {
+			const actual = sized([summary("s".repeat(5_000)), ...trailing(output)], budget);
+			if (!actual) continue;
+			expect(actual.total).toBeLessThanOrEqual(budget);
+			if (unhindered(output, budget)?.history.includes(`\n${output}\n`) && !actual.history.includes(`\n${output}\n`)) lost.push(budget);
+		}
+		expect(lost).toEqual([]);
+	});
+
+	it("leaves a huge result at least half of what it would have had", () => {
+		for (const budget of budgets) {
+			const actual = sized([summary("s".repeat(5_000)), ...trailing("r".repeat(9_000))], budget);
+			if (!actual) continue;
+			expect(actual.total).toBeLessThanOrEqual(budget);
+			const alone = resultRun(unhindered("r".repeat(9_000), budget)!.history);
+			// Half of the room: the call's arguments and the fences come out of it too.
+			expect(resultRun(actual.history)).toBeGreaterThanOrEqual(Math.floor(alone / 2) - 32);
+			// With room for it, a cut summary still holds some of the summary itself.
+			if (budget >= 2_500) expect(fencedSummary(actual.history).length).toBeGreaterThan(PREFIX.length + 100);
+		}
+	});
+
+	it("takes room from a result only for a summary that keeps more than a few characters", () => {
+		const costly: number[] = [];
+		for (const budget of budgets) {
+			const actual = sized([summary("s".repeat(5_000)), ...trailing("r".repeat(9_000))], budget);
+			if (!actual) continue;
+			const alone = resultRun(unhindered("r".repeat(9_000), budget)!.history);
+			// The omission marker and labels differ by a few bytes between the two requests.
+			if (alone - resultRun(actual.history) <= 64) continue;
+			// A summary cut to its bare label has no fence.
+			const fenced = /\(earlier conversation\)[^\n]*\n```/u.test(actual.history);
+			if (!fenced || fencedSummary(actual.history).length < PREFIX.length + 200) costly.push(budget);
+		}
+		expect(costly).toEqual([]);
+	});
+
+	it("keeps a summary under half of the room whole", () => {
+		let first: number | undefined;
+		for (const budget of budgets) {
+			const actual = sized([summary("SHORT"), ...trailing("r".repeat(9_000))], budget);
+			if (!actual) continue;
+			expect(actual.total).toBeLessThanOrEqual(budget);
+			if (actual.history.includes(summaryText("SHORT"))) first ??= budget;
+			else expect(first).toBeUndefined();
+		}
+		expect(first).toBeLessThan(1_200);
+	});
+});
+
 describe("compaction summary as the latest user message", () => {
 	const CONTINUE = /^Continue the current task/u;
 
