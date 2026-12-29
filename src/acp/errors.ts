@@ -1,3 +1,5 @@
+import type { AcpUpdateLabel } from "./events.js";
+
 export type AntigravityAcpErrorCode =
 	| "aborted"
 	| "auth"
@@ -24,7 +26,7 @@ export type AbortCause =
 /** Why the MCP bridge did not write a Pi tool result to the agent. */
 export type DeliveryFailure = "request-closed" | "guard-rejected" | "not-written";
 
-/** Diagnostic record of an abort: enums and a duration only, never content or identifiers. */
+/** Diagnostic record of an abort: fixed labels, counts and durations only, never content or identifiers. */
 export interface AbortDiagnostics {
 	cause: AbortCause;
 	/** The reply's stop reason as first read by the runtime. `unread`: the reply came after a local cancellation and was discarded unread. */
@@ -38,6 +40,19 @@ export interface AbortDiagnostics {
 		failure?: DeliveryFailure;
 		/** With `guard-rejected`: which check refused the result. */
 		rejectedBy?: "binding-mismatch" | "liveness-lost";
+	};
+	/** What the agent produced, for a prompt that was sent. Absent when nothing is known. */
+	agentOutput?: {
+		/** ACP updates since the last Pi tool result was handed over. Absent before the first result. */
+		updates?: number;
+		/** Absent when `updates` is absent or 0. */
+		lastUpdate?: { type: AcpUpdateLabel; msAgo: number };
+		/**
+		 * When stderr was last received, relative to the last Pi tool result handed over, or to the
+		 * prompt's dispatch if there was none. `since`: after that point. `earlier`: only before it.
+		 * `none`: never since the process started. Absent when unknown.
+		 */
+		stderr?: "none" | "earlier" | "since";
 	};
 }
 

@@ -20,10 +20,9 @@ import { boundedNdjsonStream } from "./bounded-stream.js";
 import { assertOwnedDispatch } from "./owned-dispatch.js";
 import { abortError, AntigravityAcpError, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
+import { PROMPT_TIMEOUT_MS } from "./prompt-limit.js";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
-// One model response, including time before its first token.
-const PROMPT_TIMEOUT_MS = 30 * 60_000;
 
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
@@ -277,8 +276,15 @@ export class AntigravityAcpConnection {
 		);
 	}
 
-	/** `onDispatch` runs synchronously just before the request's frame is handed to the agent, and never if it is not. */
-	async prompt(request: PromptRequest, signal?: AbortSignal, onDispatch?: () => void): Promise<PromptResponse> {
+	/** `onDispatch` runs synchronously just before the request's frame is handed to the agent, and never if it is not.
+	 * `onDeadline` receives a function that starts the prompt's time limit afresh. It does nothing once the
+	 * limit has been reached or the prompt has settled. */
+	async prompt(
+		request: PromptRequest,
+		signal?: AbortSignal,
+		onDispatch?: () => void,
+		onDeadline?: (restart: () => void) => void,
+	): Promise<PromptResponse> {
 		if (signal?.aborted) throw abortError();
 		// With an expected identity, a caller holding a session ID from elsewhere
 		// must not reach an unchecked process. The abort re-check must stay inline,
@@ -293,7 +299,7 @@ export class AntigravityAcpConnection {
 		const submitted = onDispatch ? { ...request } : request;
 		if (onDispatch) this.promptDispatch.set(submitted, onDispatch);
 		const pending = this.connection.prompt(submitted);
-		if (!signal) return this.withDeadline(pending, PROMPT_TIMEOUT_MS, "session/prompt");
+		if (!signal) return this.withDeadline(pending, PROMPT_TIMEOUT_MS, "session/prompt", onDeadline);
 
 		return new Promise<PromptResponse>((resolve, reject) => {
 			let settled = false;
@@ -315,7 +321,7 @@ export class AntigravityAcpConnection {
 				}, 1_500);
 			};
 			signal.addEventListener("abort", onAbort, { once: true });
-			this.withDeadline(pending, PROMPT_TIMEOUT_MS, "session/prompt").then(
+			this.withDeadline(pending, PROMPT_TIMEOUT_MS, "session/prompt", onDeadline).then(
 				(value) => {
 					if (aborting) finish(() => reject(abortError()));
 					else finish(() => resolve(value));
@@ -362,8 +368,15 @@ export class AntigravityAcpConnection {
 		});
 	}
 
-	private async withDeadline<T>(promise: Promise<T>, timeoutMs: number, phase: string): Promise<T> {
+	private async withDeadline<T>(
+		promise: Promise<T>,
+		timeoutMs: number,
+		phase: string,
+		onDeadline?: (restart: () => void) => void,
+	): Promise<T> {
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		// Set once the deadline has fired or the operation has settled: no restart after that.
+		let over = false;
 		try {
 			return await Promise.race([
 				promise.catch((error: unknown) => {
@@ -372,14 +385,24 @@ export class AntigravityAcpConnection {
 				this.protocolFailure,
 				this.processFailure,
 				new Promise<never>((_resolve, reject) => {
-					timer = setTimeout(() => {
-						void this.close();
-						reject(new AntigravityAcpError("timeout", `Antigravity ACP ${phase} timed out after ${timeoutMs}ms`));
-					}, timeoutMs);
-					timer.unref?.();
+					const arm = () => {
+						timer = setTimeout(() => {
+							over = true;
+							void this.close();
+							reject(new AntigravityAcpError("timeout", `Antigravity ACP ${phase} timed out after ${timeoutMs}ms`));
+						}, timeoutMs);
+						timer.unref?.();
+					};
+					arm();
+					onDeadline?.(() => {
+						if (over) return;
+						clearTimeout(timer);
+						arm();
+					});
 				}),
 			]);
 		} finally {
+			over = true;
 			if (timer) clearTimeout(timer);
 		}
 	}

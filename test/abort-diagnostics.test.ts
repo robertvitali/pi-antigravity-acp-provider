@@ -197,7 +197,7 @@ describe("abort cause around a Pi tool result", () => {
 		try {
 			const turn = await toolTurn(h, { ownedAssertLive: () => {} }, httpResponse((done) => done(new Error("PRIVATE-WRITE-ERROR"))));
 			const message = await drain(turn.resume());
-			expectAbort(message, { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "not-written" }) });
+			expectAbort(message, { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "not-written" }), agentOutput: { updates: 0 } });
 			expect(JSON.stringify(message.diagnostics)).not.toMatch(/PRIVATE|pi-test|echo|127\.0\.0\.1/u);
 			await turn.request;
 		} finally { await h.runtime.close(); }
@@ -208,7 +208,7 @@ describe("abort cause around a Pi tool result", () => {
 		try {
 			const turn = await toolTurn(h);
 			turn.response.destroy();
-			expectAbort(await drain(turn.resume()), { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "request-closed" }) });
+			expectAbort(await drain(turn.resume()), { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "request-closed" }), agentOutput: { updates: 0 } });
 			await turn.request;
 		} finally { await h.runtime.close(); }
 	});
@@ -223,6 +223,7 @@ describe("abort cause around a Pi tool result", () => {
 				cause: "tool-result-delivery-failed",
 				acpStopReason: "unread",
 				toolResultDelivery: delivery("failed", { failure: "guard-rejected", rejectedBy: "liveness-lost" }),
+				agentOutput: { updates: 0 },
 			});
 			await turn.request;
 		} finally { await h.runtime.close(); }
@@ -240,7 +241,7 @@ describe("abort cause around a Pi tool result", () => {
 			await turn.request;
 			h.finish("cancelled");
 			const message = await drain(writer);
-			expectAbort(message, { cause: "caller-signal", acpStopReason: "unread", toolResultDelivery: delivery("pending") });
+			expectAbort(message, { cause: "caller-signal", acpStopReason: "unread", toolResultDelivery: delivery("pending"), agentOutput: { updates: 0 } });
 		} finally { await h.runtime.close(); }
 	});
 
@@ -254,7 +255,7 @@ describe("abort cause around a Pi tool result", () => {
 			await vi.waitFor(() => expect(h.cancel).toHaveBeenCalled());
 			controller.abort();
 			h.finish("end_turn");
-			expectAbort(await drain(writer), { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "not-written" }) });
+			expectAbort(await drain(writer), { cause: "tool-result-delivery-failed", acpStopReason: "unread", toolResultDelivery: delivery("failed", { failure: "not-written" }), agentOutput: { updates: 0 } });
 			await turn.request;
 		} finally { await h.runtime.close(); }
 	});
@@ -266,7 +267,7 @@ describe("abort cause around a Pi tool result", () => {
 			const writer = turn.resume();
 			await turn.request;
 			h.finish("cancelled");
-			expectAbort(await drain(writer), { cause: "provider-cancelled", acpStopReason: "cancelled", toolResultDelivery: delivery("delivered") });
+			expectAbort(await drain(writer), { cause: "provider-cancelled", acpStopReason: "cancelled", toolResultDelivery: delivery("delivered"), agentOutput: { updates: 0 } });
 		} finally { await h.runtime.close(); }
 	});
 
@@ -277,7 +278,7 @@ describe("abort cause around a Pi tool result", () => {
 			const writer = turn.resume();
 			await turn.request;
 			h.finish("cancelled");
-			expectAbort(await drain(writer), { cause: "provider-cancelled", acpStopReason: "cancelled", toolResultDelivery: delivery("untracked") });
+			expectAbort(await drain(writer), { cause: "provider-cancelled", acpStopReason: "cancelled", toolResultDelivery: delivery("untracked"), agentOutput: { updates: 0 } });
 		} finally { await h.runtime.close(); }
 	});
 
@@ -297,7 +298,7 @@ describe("abort cause around a Pi tool result", () => {
 			const writer = turn.resume();
 			await vi.waitFor(() => expect(release).toBeTypeOf("function"));
 			h.fail(refused);
-			expectAbort(await drain(writer), { cause: "binding-mismatch", toolResultDelivery: delivery("pending") });
+			expectAbort(await drain(writer), { cause: "binding-mismatch", toolResultDelivery: delivery("pending"), agentOutput: { updates: 0 } });
 			release();
 			await turn.request;
 		} finally { await h.runtime.close(); }
@@ -336,7 +337,7 @@ describe("abort cause decided first", () => {
 			const refused = refuse();
 			h.fail(refused);
 			controller.abort();
-			expectAbort(await drain(writer), { cause, toolResultDelivery: delivery("pending") });
+			expectAbort(await drain(writer), { cause, toolResultDelivery: delivery("pending"), agentOutput: { updates: 0 } });
 			release();
 			await turn.request;
 		} finally { await h.runtime.close(); }
@@ -374,7 +375,7 @@ describe("abort cause decided first", () => {
 			const message = await drain(writer);
 			expect(rejected).toBe(true);
 			expect(controller.signal.aborted).toBe(race);
-			expectAbort(message, { cause: "binding-mismatch", toolResultDelivery: delivery("pending") });
+			expectAbort(message, { cause: "binding-mismatch", toolResultDelivery: delivery("pending"), agentOutput: { updates: 0 } });
 		} finally { release?.(); inbound.close(); await h.runtime.close(); }
 	});
 
@@ -608,7 +609,7 @@ describe("abort cause from what the runtime already knows", () => {
 			const message = await drain(h.runtime.stream(model, context, { sessionId: "pi-test", apiKey: MANAGED_AUTH_MARKER, ownedAssertLive, signal: controller.signal }));
 			expect(message.stopReason).toBe("aborted");
 			expect(message.errorMessage).toBe("expired");
-			expect(message.diagnostics?.map((entry) => entry.details)).toEqual([{ cause, toolResultDelivery: delivery("delivered") }]);
+			expect(message.diagnostics?.map((entry) => entry.details)).toEqual([{ cause, toolResultDelivery: delivery("delivered"), agentOutput: { updates: 0 } }]);
 			await h.runtime.close();
 			await request;
 		} finally { await h.runtime.close(); }

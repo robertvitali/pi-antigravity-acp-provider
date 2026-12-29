@@ -43,6 +43,7 @@ export class AntigravityProcess {
 	readonly output: WritableStream<Uint8Array>;
 	readonly exited: Promise<ProcessExit>;
 	private stderr = "";
+	private stderrWriteCount = 0;
 	private ignoredStdoutNoise = 0;
 	private settled = false;
 	private closing?: Promise<void>;
@@ -80,6 +81,7 @@ export class AntigravityProcess {
 		this.child = child;
 		child.stderr.setEncoding("utf8");
 		child.stderr.on("data", (chunk: string) => {
+			this.stderrWriteCount += 1;
 			this.stderr = redact((this.stderr + chunk).slice(-STDERR_LIMIT));
 		});
 		child.once("error", (cause) => {
@@ -101,6 +103,11 @@ export class AntigravityProcess {
 		return this.stderr;
 	}
 
+	/** Pieces of stderr received since the process started. Counted apart from the text, which stops changing once it is full. */
+	get stderrWrites(): number {
+		return this.stderrWriteCount;
+	}
+
 	get ignoredStdoutNoiseLines(): number {
 		return this.ignoredStdoutNoise;
 	}
@@ -113,6 +120,11 @@ export class AntigravityProcess {
 		// child.killed only records that kill() was called; it does not mean the
 		// process has exited. Keep it alive until exit/error settles.
 		return !this.settled && this.child.exitCode === null;
+	}
+
+	/** Whether `close()` has been called. `alive` can stay true for some time afterwards. */
+	get closeStarted(): boolean {
+		return this.closing !== undefined;
 	}
 
 	async close(): Promise<void> {

@@ -13,6 +13,32 @@ export interface AcpContextUsage {
 	used: number;
 }
 
+type AcpUpdateType = SessionNotification["update"]["sessionUpdate"];
+
+/** A content-free name for an update: its ACP type, or `other`. */
+export type AcpUpdateLabel = AcpUpdateType | "other";
+
+// Typed over the SDK's union, so that an SDK change to the update types fails type-checking.
+const UPDATE_TYPES: Record<AcpUpdateType, true> = {
+	user_message_chunk: true,
+	agent_message_chunk: true,
+	agent_thought_chunk: true,
+	tool_call: true,
+	tool_call_update: true,
+	plan: true,
+	available_commands_update: true,
+	current_mode_update: true,
+	config_option_update: true,
+	session_info_update: true,
+	usage_update: true,
+};
+
+/** The label of a notification's update, safe to keep in a run record. */
+export function updateLabel(notification: SessionNotification): AcpUpdateLabel {
+	const type = notification.update.sessionUpdate;
+	return Object.hasOwn(UPDATE_TYPES, type) ? type : "other";
+}
+
 // Far above any real window; a larger report is treated as garbage, not as capacity.
 const MAX_REPORTED_WINDOW_TOKENS = 100_000_000;
 

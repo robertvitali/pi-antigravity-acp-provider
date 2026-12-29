@@ -225,6 +225,24 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
 		}
+		// Holds the prompt after one thought: it ends on SIGUSR1, or as cancelled on session/cancel. Each SIGUSR2
+		// sends the session updates and then the stderr text of argv[3], JSON: { updates?, stderr? }.
+		if (scenario === "held-prompt") {
+			hangingPromptId = id;
+			process.once("SIGUSR1", () => {
+				if (hangingPromptId !== id) return;
+				hangingPromptId = undefined;
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			});
+			const output = JSON.parse(process.argv[3] ?? "{}");
+			process.removeAllListeners("SIGUSR2");
+			process.on("SIGUSR2", () => {
+				for (const update of output.updates ?? []) send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
+				if (output.stderr) process.stderr.write(output.stderr);
+			});
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking" } } } });
+			continue;
+		}
 		const lateResult = params.prompt.some((block) => block.type === "resource" && block.resource?.text?.includes("late-result"));
 		if (text.includes("bridge") && mcpServer && !lateResult) {
 			bridgePromptId = id;

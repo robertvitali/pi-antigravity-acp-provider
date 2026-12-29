@@ -40,6 +40,13 @@ export function bindToolResultGuard(result: CallToolResult, assertLive: () => vo
 	resultGuards.set(result, {assertLive, ...(delivered && {delivered}), ...(undelivered && {undelivered})});
 }
 
+// Results with which `onCall` refused to admit a call.
+const rejectedResults = new WeakSet<CallToolResult>();
+export function markToolRejection(result: CallToolResult): CallToolResult {
+	rejectedResults.add(result);
+	return result;
+}
+
 export interface PiToolInvocation {
 	id: string;
 	name: string;
@@ -48,7 +55,12 @@ export interface PiToolInvocation {
 
 export interface PiMcpBridgeOptions {
 	tools: readonly Tool[];
-	getToolDeliveryGuard?: () => (() => void) | undefined;
+	getToolDeliveryGuard?: (refused?: (cause: "binding-mismatch" | "liveness-lost") => void) => (() => void) | undefined;
+	/**
+	 * Asked once per POST, before its body is read. The guard it returns may let a reply that rejects
+	 * a call go out after the delivery guard refused it, unless that refusal was `liveness-lost`.
+	 */
+	getRejectionGuard?: () => (() => void) | undefined;
 	/**
 	 * `signal` aborts when the HTTP request carrying this call closes before the reply (the client
 	 * aborts or closes it, or disconnects), or when this call's own protocol instance aborts its
@@ -193,9 +205,13 @@ export class PiMcpBridge {
 		if (request.method === "DELETE") {
 			response.writeHead(typeof session === "string" && this.sessions.terminate(session) ? 200 : 404).end(); return;
 		}
+		// Taken before the body is read, so it describes the moment this POST began.
+		const rejectionGuard = this.options.getRejectionGuard?.();
 		const body = await readJson(request);
 		const abandoned = new AbortController();
 		const deliveries = new Map<string | number, Delivery>();
+		// Calls of this POST that are not admitted; only their replies may use the rejection guard.
+		const rejections = new Set<string | number>();
 		const ids = new Set<string | number>();
 		const frames = Array.isArray(body) ? body : [body];
 		for (const msg of frames) {
@@ -204,8 +220,11 @@ export class PiMcpBridge {
 				if (ids.has(msg.id)) { response.destroy(); return; }
 				ids.add(msg.id);
 				if (msg.method === "tools/call") {
-					const assertLive = this.options.getToolDeliveryGuard?.();
-					if (assertLive) deliveries.set(msg.id, { assertLive });
+					const id = msg.id;
+					if (rejectionGuard) rejections.add(id);
+					// The open turn's own grant refused: the exception must not ask it again.
+					const assertLive = this.options.getToolDeliveryGuard?.((cause) => { if (cause === "liveness-lost") rejections.delete(id); });
+					if (assertLive) deliveries.set(id, { assertLive });
 				}
 			}
 		}
@@ -247,7 +266,10 @@ export class PiMcpBridge {
 			const registered = typeof session === "string" ? this.sessions.register(session, extra.requestId, abandoned.signal) : undefined;
 			try {
 				const signal = AbortSignal.any([abandoned.signal, extra.signal, ...(registered ? [registered.signal] : [])]);
+				// Admitted from here on, unless `onCall` answers that it refused the call.
+				const uncovered = rejections.delete(extra.requestId);
 				const result = await this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args }, signal);
+				if (uncovered && rejectedResults.has(result)) rejections.add(extra.requestId);
 				const guard = resultGuards.get(result);
 				if (guard && abandoned.signal.aborted) guard.undelivered?.("request-closed");
 				else if (guard) deliveries.set(extra.requestId, guard);
@@ -288,7 +310,12 @@ export class PiMcpBridge {
 						if (id === undefined || !ids.has(id)) throw new Error("Unattributable MCP response");
 						guard = deliveries.get(id);
 						try { guard?.assertLive(); }
-						catch { deliveries.delete(id); guard?.undelivered?.("guard-rejected"); continue; }
+						catch {
+							try {
+								if (!rejectionGuard || !rejections.has(id)) throw new Error("Not an uncovered rejection");
+								rejectionGuard();
+							} catch { deliveries.delete(id); guard?.undelivered?.("guard-rejected"); continue; }
+						}
 					}
 					await new Promise<void>((resolve, reject) => response.write(value, (err) => err ? reject(err) : resolve()));
 					if (id !== undefined) deliveries.delete(id);

@@ -122,7 +122,7 @@ Recommended deadlines (configuration may tune within safe bounds):
 | Authenticate | 180 s; user interaction aware |
 | Session new/model/mode | 30 s |
 | Prompt idle | 120 s excluding active permission UI |
-| Prompt overall | 10 min |
+| Model reply | 30 min; restarts when Pi returns tool results and, with `ownedAssertLive`, when a tool turn closes with calls for Pi to run |
 | Pi tool wait | 300 s per call, from when Pi is shown the call |
 | Cancel grace | 1.5 s |
 | SIGTERM → SIGKILL | 1 s |
@@ -300,9 +300,17 @@ Rules:
 - A Pi turn re-attaches to the detached prompt only when its context is exactly the closed tool turn followed by a result for every call shown in it, the tools are unchanged, and none of those calls has already been answered. It is never queued behind the prompt that waits for it.
 - Any other Pi turn that finds a detached prompt cancels it and starts a new prompt after it has ended.
 - While detached, agent output is buffered (bounded by entries and characters) and calls are held (bounded by count) for the returning turn. A held call is released if the agent abandons its MCP request.
+- For a caller supplying `ownedAssertLive`, a call that is rejected outright while Pi is running a tool it was shown is answered with its error at once. The prompt must still be current and not cancelling, no matched returning turn may have failed to attach since the last successful attach, and the agent must be alive and not closing. If a turn is open by then, its grant decides, and a refusal is final. This rejection is the only owned tool-call reply under this exception that may be sent without a live turn; results, permission replies and accepted calls still need one. A run stopped before its returning turn is matched may still get this reply until the prompt ends.
 - Without an owned response deadline, an expired tool wait answers only that call with a timeout error. If Pi later returns its result, that turn cancels the old prompt and a new prompt carries the result.
 - For a caller supplying `ownedAssertLive`, an expired wait while detached must not resume generation by sending a tool error. Cancel the old prompt before releasing its pending calls; preserve the agent when it acknowledges completion, and close it if it ignores cancellation. Reattachment requires the exact closed assistant turn and its tool results, plus a fresh response grant from the caller. A result for an expired or unrelated call does not authorize resumption.
 - Cancellation has one path: answer outstanding calls, send `session/cancel` and, if the prompt has not ended within the cancel grace, close the agent and drop the binding.
+
+An aborted request's `antigravity_abort` diagnostics entry may carry `agentOutput`, which holds fixed labels, counts and durations only, never content or identifiers:
+
+- `updates` is the number of ACP session updates received since the last Pi tool result was handed to the bridge, including updates not shown to Pi. `lastUpdate` gives the type and age of the last one. Both exist only once a tool result was handed over, so a stall in the first reply shows only `stderr`. The count starts at the handover, not when the agent received the result.
+- `stderr` is `since` if the agent process wrote to stderr after the last tool result was handed over, or after the prompt was sent if there was none; `earlier` if it wrote only before that; `none` if it has not written since it started. It is absent when unknown. The supervisor shares this stream.
+- stderr is placed by when the provider received it: text read just after the handover counts as `since`, and text not yet read when the record is made is missed. `earlier` can refer to an earlier prompt of the same process.
+- Update types the ACP SDK rejects are not counted, and a chunk's label does not say whether the chunk was empty.
 
 ## 10. State persistence
 

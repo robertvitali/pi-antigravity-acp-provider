@@ -32,12 +32,13 @@ import {
 	PERMISSION_TOOL_NAME,
 } from "./constants.js";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants.js";
-import { type AcpActivity, type AcpContextUsage, contextUsageFromUpdate, mapSessionUpdate } from "./acp/events.js";
+import { type AcpActivity, type AcpContextUsage, type AcpUpdateLabel, contextUsageFromUpdate, mapSessionUpdate, updateLabel } from "./acp/events.js";
 import { ensureAntigravityAcpReady } from "./acp/setup.js";
 import { HeadlessOAuthRelay, shouldUseHeadlessOAuth } from "./acp/headless-oauth.js";
 import {
 	PiMcpBridge,
 	bindToolResultGuard,
+	markToolRejection,
 	piToolFingerprint,
 	type PiToolInvocation,
 } from "./mcp/bridge.js";
@@ -114,10 +115,21 @@ interface ActivePrompt {
 	bufferedChars: number;
 	/** Set once, when the prompt enters cancelling. */
 	cancelReason: string | undefined;
+	/** A returning turn was matched and has not fully attached: no immediate error reply meanwhile. */
+	rejectionsBlocked?: boolean;
+	/** Starts the time limit of the ACP prompt afresh. Unset until the prompt is sent. */
+	restartDeadline?: () => void;
 	/** Diagnostics only: the record of the call that started this prompt. */
 	abort: AbortRecord;
 	/** Diagnostics only: the last Pi tool result handed to the MCP bridge. */
 	delivery?: ToolDelivery;
+	/** Diagnostics only: set when the prompt is sent. `window` starts at each result handover, never at dispatch. */
+	output?: {
+		agent: { readonly stderrWrites?: number };
+		/** `stderrWrites` at the last result handover, or at dispatch before the first one. */
+		stderrMark: number | undefined;
+		window?: { updates: number; last?: { type: AcpUpdateLabel; at: number } };
+	};
 	/** Resolves when the ACP prompt has ended, however it ended. */
 	settled: Promise<void>;
 }
@@ -130,7 +142,7 @@ interface ActivePrompt {
 interface AbortRecord {
 	cause?: AbortCause;
 	/** A cancellation's own snapshot, possibly empty; null if it could not be taken. Without one, the report takes it. */
-	delivery?: Pick<AbortDiagnostics, "toolResultDelivery"> | null;
+	delivery?: AbortSnapshot | null;
 	/** Set once the prompt's abort listener is installed: a signal that fires from then on records itself. */
 	listening?: boolean;
 	/** A refusal met before that. It yields to a signal that the report finds fired. */
@@ -140,6 +152,8 @@ interface AbortRecord {
 }
 
 type ToolDelivery = Omit<NonNullable<AbortDiagnostics["toolResultDelivery"]>, "msSinceSent"> & { sentAt: number };
+
+type AbortSnapshot = Pick<AbortDiagnostics, "toolResultDelivery" | "agentOutput">;
 
 interface Binding {
 	key: string;
@@ -522,6 +536,8 @@ export class AntigravityRuntime {
 				options.signal?.aborted !== true
 			) {
 				attempt(() => { call.attach = waiting; });
+				// Behaviour, not diagnostics: no immediate error reply until this turn has fully attached.
+				waiting.rejectionsBlocked = true;
 				this.attachTurn(binding, waiting, writer, context, returned, options.ownedAssertLive, call);
 				await this.awaitPrompt(binding, waiting, options.signal);
 				return;
@@ -678,7 +694,9 @@ export class AntigravityRuntime {
 					charge = { ...sent, revision: owner.usageRevision };
 					owner.unreportedBytes += sent.bytes;
 					owner.unreportedImages += sent.images;
+					attempt(() => { const agent = owner.connection.process; started.output = { agent, stderrMark: agent.stderrWrites }; });
 				},
+				(restart) => { started.restartDeadline = restart; },
 			);
 			acpPromptEnded = true;
 			if (started.cancelReason !== undefined) {
@@ -719,7 +737,7 @@ export class AntigravityRuntime {
 			// The signal is not read here. An abort during a model change, before the listener exists,
 			// reports a recorded refusal (dispatch guard or permission reply) or `other`: a stale
 			// connection error can reject that request while the caller's signal is still live.
-			(prompt?.writer ?? writer).fail(failure, (aborted = isAbort(failure)), aborted ? attempt(() => abortDiagnostics(call, false, prompt?.delivery, acpStopReason, discardedUnread)) : undefined);
+			(prompt?.writer ?? writer).fail(failure, (aborted = isAbort(failure)), aborted ? attempt(() => abortDiagnostics(call, false, prompt?.delivery, prompt?.output, acpStopReason, discardedUnread)) : undefined);
 			if (!binding.connection.process.alive) await this.dropBinding(key, binding);
 			throw failure;
 		} finally {
@@ -759,6 +777,8 @@ export class AntigravityRuntime {
 		prompt.writer.done("toolUse");
 		prompt.closedAssistantFingerprint = messageFingerprint(prompt.writer.message);
 		this.transition(prompt, "detached");
+		// An owned wait for Pi is bounded by the tool limit, so it does not count against the reply.
+		if (prompt.ownedAssertLive && awaitsShownTool(prompt)) prompt.restartDeadline?.();
 		// A competitor that arrived before toolUse is already queued behind this prompt.
 		// It cannot be the returning turn: Pi had not yet received the tool call.
 		for (const stillWaiting of binding.queuedTurns) {
@@ -812,6 +832,10 @@ export class AntigravityRuntime {
 			pending.settled = true;
 			const delivery: ToolDelivery = { state: assertLive ? "pending" : "untracked", sentAt: clock() };
 			attempt(() => { prompt.delivery = delivery; });
+			attempt(() => {
+				const agent = prompt.output?.agent;
+				if (agent) prompt.output = { agent, stderrMark: agent.stderrWrites, window: { updates: 0 } };
+			});
 			if (assertLive) bindToolResultGuard(result, () => {
 				if (binding.prompt !== prompt || prompt.writer !== writer || prompt.phase !== "attached") {
 					attempt(() => { delivery.rejectedBy = "binding-mismatch"; });
@@ -838,6 +862,9 @@ export class AntigravityRuntime {
 			});
 			pending.resolve(result);
 		}
+		prompt.rejectionsBlocked = false;
+		// The limit is for one reply, and the results start the next.
+		prompt.restartDeadline?.();
 	}
 
 	/**
@@ -848,7 +875,7 @@ export class AntigravityRuntime {
 		if (prompt.phase === "cancelling" || binding.prompt !== prompt) return;
 		this.transition(prompt, "cancelling");
 		prompt.cancelReason = reason;
-		attempt(() => decideAbort(prompt.abort, cause, deliverySnapshot(prompt.delivery)));
+		attempt(() => decideAbort(prompt.abort, cause, deliverySnapshot(prompt.delivery, prompt.output)));
 		// A tool error is itself a continuation. For owned turns, settle replies
 		// only after ACP has acknowledged the prompt ending or its process exited.
 		if (!prompt.ownedAssertLive) cancelPiTools(prompt, reason);
@@ -977,7 +1004,8 @@ export class AntigravityRuntime {
 				bridge = new PiMcpBridge({
 					tools,
 					onCall: (invocation, signal) => this.requestPiTool(binding, invocation, signal),
-					getToolDeliveryGuard: () => this.receiptGuard(binding),
+					getToolDeliveryGuard: (refused) => this.receiptGuard(binding, refused),
+					getRejectionGuard: () => this.rejectionGuard(binding),
 				});
 				mcpServer = await bridge.start();
 			}
@@ -1101,7 +1129,7 @@ export class AntigravityRuntime {
 			return Promise.resolve(toolFailure("Pi cannot accept this tool call in the current turn"));
 		}
 		if (prompt.tools.size >= this.maxPendingPiTools) {
-			return Promise.resolve(toolFailure("Too many Pi tool calls are already waiting in this turn"));
+			return Promise.resolve(markToolRejection(toolFailure("Too many Pi tool calls are already waiting in this turn")));
 		}
 		// The arguments came from the agent and the result goes back to it: both are resident text.
 		const resident = binding;
@@ -1191,6 +1219,25 @@ export class AntigravityRuntime {
 	}
 
 	/**
+	 * For a POST that begins while an owned prompt is detached and Pi is running a tool it was shown:
+	 * the guard under which a rejection of the agent's own call may be sent without a live turn.
+	 */
+	private rejectionGuard(binding: Binding | undefined): (() => void) | undefined {
+		const prompt = binding?.prompt;
+		if (!binding || !prompt?.ownedAssertLive || prompt.phase !== "detached" || !awaitsShownTool(prompt)) return undefined;
+		return () => {
+			const agent = binding.connection.process;
+			if (binding.prompt !== prompt || prompt.rejectionsBlocked || binding.retirement || !agent.alive || agent.closeStarted) throw abortError();
+			if (prompt.phase === "attached") {
+				// A bare call, as in receiptGuard: the caller's guard must not see the prompt as its receiver.
+				const assertLive = prompt.ownedAssertLive;
+				if (!assertLive) throw abortError();
+				assertLive();
+			} else if (prompt.phase !== "detached" || !awaitsShownTool(prompt)) throw abortError();
+		};
+	}
+
+	/**
 	 * A refused permission reply closes the agent, which ends whichever prompt is running then, so
 	 * the cause is recorded on that prompt. A refusal by the MCP bridge ends nothing by itself.
 	 */
@@ -1226,6 +1273,14 @@ export class AntigravityRuntime {
 
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
 		if (!binding || notification.sessionId !== binding.session.sessionId) return;
+		// Diagnostics only: counted on arrival, so that updates Pi is never shown count too.
+		attempt(() => {
+			const running = binding.prompt;
+			const seen = running?.output?.window;
+			if (!seen || running.phase === "cancelling") return;
+			seen.updates += 1;
+			seen.last = { type: updateLabel(notification), at: clock() };
+		});
 		// Usage describes the session, not a Pi turn: it applies whether or not a prompt is running.
 		const usage = contextUsageFromUpdate(notification);
 		if (usage) {
@@ -1453,6 +1508,11 @@ function applyActivity(writer: PiEventWriter, activity: AcpActivity): void {
 	else if (activity.type === "tool" || activity.type === "plan") writer.thinking(activity.text);
 }
 
+/** Whether a call shown to Pi still waits for its result; only then does the tool limit bound the wait. */
+function awaitsShownTool(prompt: ActivePrompt): boolean {
+	return prompt.shown.some((pending) => !pending.settled);
+}
+
 function cancelPermission(binding: Binding): void {
 	if (!binding.permission) return;
 	clearTimeout(binding.permission.timer);
@@ -1541,13 +1601,38 @@ function clock(): number {
 	}
 }
 
+/** Where the agent's stderr stands against the mark; the text itself is never read. */
+function stderrLabel(output: NonNullable<ActivePrompt["output"]>): "none" | "earlier" | "since" | undefined {
+	const { agent: { stderrWrites }, stderrMark } = output;
+	if (typeof stderrWrites !== "number" || typeof stderrMark !== "number") return undefined;
+	if (stderrWrites > stderrMark) return "since";
+	return stderrWrites > 0 ? "earlier" : "none";
+}
+
 /** Null only if the snapshot could not be taken. Never throws into the flow that takes it. */
-function deliverySnapshot(delivery: ToolDelivery | undefined): Pick<AbortDiagnostics, "toolResultDelivery"> | null {
+function deliverySnapshot(delivery: ToolDelivery | undefined, output: ActivePrompt["output"]): AbortSnapshot | null {
 	try {
-		if (!delivery) return {};
-		const { sentAt, ...fields } = delivery;
-		const msSinceSent = Math.round(clock() - sentAt);
-		return Number.isFinite(msSinceSent) ? { toolResultDelivery: { ...fields, msSinceSent } } : null;
+		const snapshot: AbortSnapshot = {};
+		const agentOutput: NonNullable<AbortDiagnostics["agentOutput"]> = {};
+		const last = output?.window?.last;
+		// One reading for every duration, taken only if there is one to report.
+		const now = delivery || last ? clock() : 0;
+		if (delivery) {
+			const { sentAt, ...fields } = delivery;
+			const msSinceSent = Math.round(now - sentAt);
+			if (!Number.isFinite(msSinceSent)) return null;
+			snapshot.toolResultDelivery = { ...fields, msSinceSent };
+		}
+		if (output?.window) agentOutput.updates = output.window.updates;
+		if (last) {
+			const msAgo = Math.round(now - last.at);
+			if (!Number.isFinite(msAgo)) return null;
+			agentOutput.lastUpdate = { type: last.type, msAgo };
+		}
+		const stderr = output && stderrLabel(output);
+		if (stderr) agentOutput.stderr = stderr;
+		if (Object.keys(agentOutput).length > 0) snapshot.agentOutput = agentOutput;
+		return snapshot;
 	} catch {
 		return null;
 	}
@@ -1562,6 +1647,7 @@ function abortDiagnostics(
 	call: AbortRecord,
 	signalled: boolean,
 	delivery?: ToolDelivery,
+	output?: ActivePrompt["output"],
 	stopReason?: string,
 	discardedUnread = false,
 ): AbortDiagnostics | undefined {
@@ -1569,7 +1655,7 @@ function abortDiagnostics(
 		// A refused returning turn can leave the prompt waiting, so its own refusal is on its call's
 		// record; an earlier decision about that prompt still comes first.
 		const record = call.attach?.abort.cause ? call.attach.abort : call;
-		const snapshot = record.delivery !== undefined ? record.delivery : deliverySnapshot(delivery ?? call.attach?.delivery);
+		const snapshot = record.delivery !== undefined ? record.delivery : deliverySnapshot(delivery ?? call.attach?.delivery, output ?? call.attach?.output);
 		if (!snapshot) return undefined;
 		return {
 			cause: record.cause ?? (signalled ? "caller-signal" : (record.refused ?? "other")),
