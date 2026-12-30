@@ -4,10 +4,13 @@ import { describe, expect, it, vi } from "vitest";
 
 import { updateLabel } from "../src/acp/events.js";
 import { AntigravityProcess } from "../src/acp/process.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
 
 const ignoreTermFixture = fileURLToPath(new URL("./fixtures/ignore-term.mjs", import.meta.url));
 
 describe.skipIf(process.platform === "win32")("process diagnostic sources", () => {
+	isolateOfflineNetwork();
+
 	it("reports that closing has started while the process is still alive", async () => {
 		const child = new AntigravityProcess({
 			cwd: process.cwd(),

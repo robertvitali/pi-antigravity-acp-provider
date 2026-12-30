@@ -144,14 +144,49 @@ Tool outputs, other-provider messages, and repository files are untrusted. Mark 
 
 - Resolve package entry; validate regular file and expected package provenance.
 - `spawn(process.execPath, args, {shell:false})`.
-- Minimal inherited environment where feasible; never add secrets globally.
-- API key crosses only JSON-RPC stdin. Beware debug frame logging.
 - Separate stdout/stderr; maximum line/frame size; maximum buffered partial line.
 - Reject malformed/oversize JSON; kill compromised process generation.
 - Bound stderr ring (for example 8–32 KiB) and redact key/token/header patterns.
 - Launch through a packaged parent-death supervisor: dedicated process group on POSIX plus original-parent PID/IPC monitoring, and a tested Job Object/tree strategy on Windows. ACP-stdin EOF is an additional signal, not the sole guarantee. Abrupt-parent smoke tests must prove no orphaned watchdog, agent, or tool grandchildren.
-- Do not enable Node inspector or arbitrary `NODE_OPTIONS` from package configuration; decide whether to strip dangerous inherited injection variables while preserving required proxy/cert settings.
 - Custom command/args overrides are off by default, shown by doctor, and never concatenated through a shell.
+
+### Agent environment and login
+
+The provider uses personal subscription OAuth only. It does not use API keys or fall back to a different sign-in or billing route. At spawn, it builds a fresh environment from an allowlist. An explicit `env` replaces the parent environment, even if it is empty or partial; missing values are not filled from the parent. Only the selected map's own string values are considered. Empty strings are kept unless a setting below requires a particular or nonempty value.
+
+| Scope | Permitted names |
+| --- | --- |
+| Home, helpers and temporary storage | `HOME`, `PATH`, `TMPDIR`, `TMP`, `TEMP`, `USER`, `LOGNAME`, `SHELL` |
+| Locale | `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `LC_COLLATE`, `LC_NUMERIC`, `LC_TIME`, `LC_MONETARY` |
+| Proxy and bypass | `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY`, `all_proxy`, `NO_PROXY`, `no_proxy` (subject to the checks below) |
+| Certificates | `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE` |
+| Windows only | `USERPROFILE`, `SYSTEMROOT`, `WINDIR`, `APPDATA`, `LOCALAPPDATA`, `HOMEDRIVE`, `HOMEPATH`, `USERNAME` |
+
+Default standalone Gemini and the exact managed Gemini history launch also keep `GEMINI_HOME`. Only the exact managed history launch can receive `AGY_ACP_FORCE_FILE_STORAGE=1`, and only from an explicit map. That launch requires macOS, `/usr/bin/python3`, and the exact `-I -B <packaged script> --command <nonempty command>` argument prefix. Outside that shape, the provider refuses before spawn if the command is the packaged script, the arguments begin with the exact `-I -B <packaged script>` prefix regardless of the command, or the basename starts with `python` or `pypy` (ignoring case) and the packaged script is its script operand. The operand check skips recognized interpreter options and their values, honors `--`, and treats arguments after another script, `-c`, or `-m` as data. If an unknown interpreter option makes the operand ambiguous, a later argument identifying the packaged script is refused. The command and operand path comparisons are lexical, relative to the launch working directory, and do not discover symlinks, wrappers, or aliases. Managed Claude, other explicit commands, entry fixtures, and downloaded-runtime validation get no extra names; Claude selects its separate profile through fixed arguments.
+
+Google sign-in through the history supervisor launch is refused in both modes. Google browser sign-in additionally keeps `GEMINI_HOME`, `BROWSER`, `DISPLAY`, `WAYLAND_DISPLAY`, and `XDG_RUNTIME_DIR`. Google manual sign-in keeps `GEMINI_HOME` and uses the relay's explicit map, with its browser helper, capture-file setting and prefixed path. The filter requires the map to supply its own nonempty `BROWSER`, `PI_ANTIGRAVITY_OAUTH_CAPTURE_FILE`, and `PATH`; it does not check where the map came from. Fresh browser sign-in can fail on X11 setups that need a separately selected `XAUTHORITY` file; that variable is not forwarded.
+
+On POSIX, names are case-sensitive. On Windows, names are recognized without regard to ASCII case. After checking every permitted proxy and bypass spelling, the first eligible original key in lexicographic order wins among aliases with the same name. Other names are excluded, including unrelated credentials, SSH-agent access, `NODE_OPTIONS`, and settings that select the live checks or confirm a profile.
+
+### Proxy settings
+
+An address setting can be empty, or contain a DNS name, IPv4 address or bracketed IPv6 address with an optional port from 1 to 65535. It can also use `http://`, `https://`, `socks://`, `socks4://`, `socks4a://`, `socks5://`, or `socks5h://`, with the same host and optional port and at most a root slash. User information is never accepted, even without a password or with an empty username. Unclear addresses, including lists, non-root paths, queries and fragments, are refused. Accepted values pass unchanged.
+
+For `NO_PROXY` and `no_proxy`, the provider rejects a NUL character, then checks each trimmed, comma-separated entry. It rejects `@` in the authority (after any leading scheme and `://`, or leading `//`, and before the first `/`, `?`, or `#`). It also rejects assignments to `password`, `passwd`, `pwd`, `token`, `access_token`, `api_key`, or `apikey`, ignoring case and allowing ASCII whitespace around the key, at the start of the entry or after `?`, `&`, `#`, or `;`. Other entries pass unchanged. This is a limited credential check, not a bypass-list parser or a guarantee about what the agent does with the list. It does not decode percent escapes or recognize every way to write credentials.
+
+A refused proxy setting stops startup with this fixed message, including during qualified runtime setup:
+
+> Antigravity did not start because a proxy setting contains credentials or is unclear. Use a proxy address without credentials and check the proxy settings.
+
+Check the proxy and bypass settings locally, including any case aliases. Use a clear address without user information and remove credentials from bypass entries. Do not send configuration values to support. The provider does not silently drop a refused setting or switch to a direct connection.
+
+### Saved-profile checks
+
+`test/live-subscription-environment.test.ts` has two opt-in cases: `managed Gemini environment` (`PI_AGY_ENV_GEMINI_LIVE=1`, `gemini-4-carbon` at low effort) and `managed Claude environment` (`PI_AGY_ENV_CLAUDE_LIVE=1`, `claude-sonnet-5-5` at low effort). Run them separately, with owner approval. Each spends subscription quota on one discovery and one short turn without tools. The check requires the exact advertised low variant, a normal stop with the requested marker, no tool calls, and observed exits of the provider-launched children. Report check results and fixed failure categories only, not profile paths or raw responses. The checks contain SDK console diagnostics and report only whether one occurred. This does not cover the test runner's own error output.
+
+For either case, set `PI_AGY_ENV_PI_PROFILE` to the absolute path of the existing `antigravity-acp` directory the owner confirmed. Both cases check its device and inode against the selected directory before reading the saved Google login. For Gemini, setting it also confirms the profile is exclusively Pi-owned, idle history cleanup is safe, and all older ACP runtimes have stopped. The history supervisor may clear history before it starts the agent. Keep the directory and its ancestors stable: the test checks the filtered environment and directory identity before each spawn, but cannot prevent a replacement between its check and the supervisor's open.
+
+These checks qualify saved profiles on the tested machine and network. They do not establish independent serving-model identity, verify history deletion, qualify fresh Google or separate Claude sign-in, or cover all proxy or custom CA setups, Keychain configurations, native Windows, or other models and efforts. The environment filter does not apply to Pi's separate version checks. The agent is still an unsandboxed local program: filtering names does not prevent filesystem access or detect arbitrary secrets in permitted settings.
 
 A malicious workspace can influence Gemini project settings/extensions. Follow Gemini's own trust model; warn before starting in untrusted projects. The provider should not bypass Pi's project trust prompt or force Gemini trust flags.
 

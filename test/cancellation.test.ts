@@ -2,10 +2,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { AntigravityAcpConnection as Connection } from "../src/acp/connection.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
 
 const fixture = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
 
 describe("catalog refresh cancellation", () => {
+	isolateOfflineNetwork();
+
 	it("observes an already-started request when cancellation precedes withAbort", async () => {
 		const unhandled: unknown[] = [];
 		const listener = (error: unknown) => { unhandled.push(error); };

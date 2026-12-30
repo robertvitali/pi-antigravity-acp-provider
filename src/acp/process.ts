@@ -5,7 +5,13 @@ import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import { resolveAntigravityAcpLaunch } from "./antigravity.js";
-import { redact } from "./errors.js";
+import { AntigravityAcpError, redact } from "./errors.js";
+import { selectSubscriptionEnvironment, type LaunchKind } from "./subscription-environment.js";
+
+const HISTORY_INTERPRETER = "/usr/bin/python3";
+const HISTORY_ENTRY = fileURLToPath(new URL("./history-supervisor.py", import.meta.url));
+const HISTORY_PREFIX = ["-I", "-B", HISTORY_ENTRY] as const;
+const HISTORY_COMMAND_MARKER = "--command";
 const STDERR_LIMIT = 16 * 1024;
 // Longer than supervisor.mjs's 750 ms agent-tree escalation window.
 const KILL_GRACE_MS = 1_500;
@@ -17,6 +23,7 @@ export interface AntigravityProcessOptions {
 	command?: string;
 	args?: string[];
 	env?: NodeJS.ProcessEnv;
+	googleLogin?: "browser" | "manual";
 	shutdownGraceMs?: number;
 }
 
@@ -53,26 +60,51 @@ export class AntigravityProcess {
 	constructor(options: AntigravityProcessOptions) {
 		this.shutdownGraceMs = options.shutdownGraceMs ?? KILL_GRACE_MS;
 		this.hardKillWaitMs = options.shutdownGraceMs === undefined ? KILL_GRACE_MS : 1_000;
+		const cwd = path.resolve(options.cwd);
 		let command: string;
 		let args: string[];
+		let kind: LaunchKind = "generic";
 		if (options.command) {
 			command = options.command;
 			args = options.args ?? [];
+			if (
+				process.platform === "darwin" && command === HISTORY_INTERPRETER &&
+				HISTORY_PREFIX.every((arg, index) => args[index] === arg) &&
+				args[HISTORY_PREFIX.length] === HISTORY_COMMAND_MARKER &&
+				typeof args[HISTORY_PREFIX.length + 1] === "string" && args[HISTORY_PREFIX.length + 1] !== ""
+			) {
+				kind = "history";
+			} else {
+				refuseUnmanagedHistoryLaunch(command, args, cwd);
+			}
 		} else {
 			const launch = options.entryPath
 				? { command: process.execPath, args: [options.entryPath, ...(options.args ?? [])] }
 				: resolveAntigravityAcpLaunch();
+			if (!options.entryPath) {
+				refuseUnmanagedHistoryLaunch(launch.command, launch.args, cwd);
+				kind = "standalone";
+			}
 			command = process.execPath;
 			args = [resolveSupervisorEntry(), "--command", launch.command, ...launch.args];
 		}
+		if (options.googleLogin) {
+			if (kind === "history") {
+				throw new AntigravityAcpError("spawn", "Google sign-in is not supported with Antigravity history supervision.");
+			}
+			kind = options.googleLogin === "manual" ? "manual-login" : "browser-login";
+		}
+		const env = selectSubscriptionEnvironment(options.env ?? process.env, { kind, explicit: options.env != null });
+		// Node would reinsert its ambient setting unless the supplied map owns this key.
+		Object.defineProperty(env, "NODE_V8_COVERAGE", { value: undefined });
 		let resolveExit!: (exit: ProcessExit) => void;
 		this.exited = new Promise((resolve) => {
 			resolveExit = resolve;
 		});
 
 		const child = spawn(command, args, {
-			cwd: path.resolve(options.cwd),
-			env: subscriptionEnvironment(options.env ?? process.env),
+			cwd,
+			env,
 			stdio: ["pipe", "pipe", "pipe"],
 			shell: false,
 			windowsHide: true,
@@ -183,20 +215,39 @@ function delay(ms: number): Promise<void> {
 	});
 }
 
-
-/** Keep saved personal OAuth as the only billing route. */
-function subscriptionEnvironment(input: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
- const env = { ...input };
- for (const key of Object.keys(env)) {
-  if (/^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_.*|GCLOUD_.*|CLOUDSDK_.*|AGY_ACP_CCPA_.*|AGY_ACP_ENABLE_OAUTH|GOOGLE_GENAI_USE_VERTEXAI|ANTIGRAVITY_HARNESS_PATH|NODE_OPTIONS|NODE_PATH|PYTHONPATH|PYTHONHOME|LD_PRELOAD|DYLD_.*)$/.test(key)) delete env[key];
- }
- return env;
+/** The script can clean a fallback profile before the agent starts. Do not resolve wrappers or aliases. */
+function refuseUnmanagedHistoryLaunch(command: string, args: string[], cwd: string): void {
+	const isHistoryEntry = (file: string) => path.resolve(cwd, file) === HISTORY_ENTRY;
+	let history = isHistoryEntry(command) || HISTORY_PREFIX.every((arg, index) => args[index] === arg);
+	if (!history && /^(?:python|pypy)/i.test(path.basename(command))) {
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--" || arg === "-" || !arg.startsWith("-")) {
+				const script = arg === "--" ? args[i + 1] : arg;
+				history = script !== undefined && isHistoryEntry(script);
+				break;
+			}
+			if (arg === "--check-hash-based-pycs") { i++; continue; }
+			if (arg.startsWith("--check-hash-based-pycs=") || /^--(?:help(?:-env|-xoptions|-all)?|version)$/.test(arg)) continue;
+			// A value-taking short option ends a cluster; the rest of the token is its value.
+			const short = /^-[bBdEhiIOPqRsSuvVx]*(?:([cmWX])(.*))?$/s.exec(arg);
+			if (!short) {
+				// Unknown option: we cannot tell which of the remaining arguments is the script.
+				history = args.slice(i + 1).some(isHistoryEntry);
+				break;
+			}
+			if (short[1] === "c" || short[1] === "m") break;
+			if (short[1] && !short[2]) i++; // A separate -W or -X value.
+		}
+	}
+	if (history) {
+		throw new AntigravityAcpError("spawn", "Antigravity did not start because the history supervisor launch is not supported.");
+	}
 }
 
 /** Explicit opt-in for the Pi-owned ACP profile; does not change default launches. */
 export function resolveHistorySupervisorLaunch(): { command: string; args: string[]; shutdownGraceMs: number } {
- if (process.platform !== "darwin") throw new Error("ACP history cleanup requires macOS /usr/bin/python3");
- const command = "/usr/bin/python3";
- accessSync(command, constants.X_OK);
- return { command, args: ["-I", "-B", fileURLToPath(new URL("./history-supervisor.py", import.meta.url))], shutdownGraceMs: 10_000 };
+	if (process.platform !== "darwin") throw new Error("ACP history cleanup requires macOS /usr/bin/python3");
+	accessSync(HISTORY_INTERPRETER, constants.X_OK);
+	return { command: HISTORY_INTERPRETER, args: [...HISTORY_PREFIX], shutdownGraceMs: 10_000 };
 }

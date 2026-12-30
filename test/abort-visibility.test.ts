@@ -11,6 +11,7 @@ import { abortError } from "../src/acp/errors.js";
 import { assertOwnedDispatch } from "../src/acp/owned-dispatch.js";
 import { PiMcpBridge } from "../src/mcp/bridge.js";
 import { AntigravityRuntime, type AntigravityStreamOptions, MANAGED_AUTH_MARKER } from "../src/runtime.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
 
 // What the abort entry records of the agent's output. The real runtime and the real bridge request handler,
 // without a listening socket; with a mock connection, or with the real connection and a child process.
@@ -363,6 +364,8 @@ describe("a failing diagnostic step", () => {
 });
 
 describe.skipIf(process.platform === "win32")("output of a real agent process", () => {
+	isolateOfflineNetwork();
+
 	/**
 	 * A sent prompt on a `held-prompt` child behind the real connection. Each `signal()` makes the child send
 	 * `output`.

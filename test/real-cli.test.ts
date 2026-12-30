@@ -27,15 +27,22 @@ describe.skipIf(!enabled)("Google Antigravity ACP contract", () => {
 	}, 60_000);
 
 	it.skipIf(process.platform === "win32")("captures the real headless OAuth authorization URL", async () => {
-		const home = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-headless-contract-"));
-		const relay = new HeadlessOAuthRelay({ ...process.env, HOME: home });
 		const controller = new AbortController();
-		const connection = new AntigravityAcpConnection({
-			cwd: process.cwd(),
-			env: relay.env,
-			initializeTimeoutMs: 45_000,
-		});
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-headless-contract-"));
+		let relay: HeadlessOAuthRelay | undefined;
+		let connection: AntigravityAcpConnection | undefined;
 		try {
+			const home = path.join(directory, "home");
+			const geminiHome = path.join(directory, "gemini");
+			fs.mkdirSync(home);
+			fs.mkdirSync(geminiHome);
+			relay = new HeadlessOAuthRelay({ ...process.env, HOME: home, GEMINI_HOME: geminiHome });
+			connection = new AntigravityAcpConnection({
+				cwd: process.cwd(),
+				env: relay.env,
+				googleLogin: "manual",
+				initializeTimeoutMs: 45_000,
+			});
 			const initialize = await connection.initialize();
 			const method = initialize.authMethods?.find((candidate) => candidate.id === "oauth-personal");
 			expect(method).toBeDefined();
@@ -51,9 +58,15 @@ describe.skipIf(!enabled)("Google Antigravity ACP contract", () => {
 			await expect(authentication).rejects.toMatchObject({ code: "aborted" });
 		} finally {
 			controller.abort();
-			relay.dispose();
-			await connection.close();
-			fs.rmSync(home, { recursive: true, force: true });
+			try {
+				try {
+					relay?.dispose();
+				} finally {
+					await connection?.close();
+				}
+			} finally {
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
 		}
 	}, 90_000);
 });

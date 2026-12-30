@@ -1,8 +1,18 @@
+import type { SpawnOptions } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { AGY_CLAUDE_SETTINGS, agyClaudeToolSchemaDir, agyCliLaunch, ensureAgyClaudeProfile, qualifiedRuntime, installQualifiedRuntime, resolveQualifiedRuntime } from "../src/acp/setup.js";
+import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "../src/acp/connection.js";
+import * as errors from "../src/acp/errors.js";
+import { AGY_CLAUDE_PROFILE, AGY_CLAUDE_QUALIFIED_VERSION, AGY_CLAUDE_SETTINGS, agyClaudeConnection, agyClaudeToolSchemaDir, agyCliLaunch, ensureAgyClaudeProfile, qualifiedRuntime, installQualifiedRuntime, resolveQualifiedRuntime } from "../src/acp/setup.js";
+
+const spawn = vi.hoisted(() => vi.fn((_command: string, _args: readonly string[], _options: SpawnOptions): unknown => {
+ throw new Error("fixture spawn blocked");
+}));
+vi.mock("node:child_process", async (importOriginal) => ({ ...await importOriginal<typeof import("node:child_process")>(), spawn }));
 
 describe("qualified subscription runtime", () => {
  it("selects the verified Google release independently of upstream rolling manifests", () => {
@@ -81,8 +91,7 @@ it("refuses an installed unqualified newer release without downloading", async (
  } finally { homeMock.mockRestore(); vi.unstubAllGlobals(); fs.rmSync(home, { recursive: true, force: true }); }
 });
 
-it("upgrades past an older managed install and never resolves it as qualified", async () => {
- const home = fs.mkdtempSync(path.join(os.tmpdir(), "acp-older-"));
+function putOlderInstall(home: string) {
  const root = path.join(home, ".local/opt/agy-acp");
  const older = path.join(root, "versions", "older");
  fs.mkdirSync(older, { recursive: true });
@@ -93,6 +102,13 @@ it("upgrades past an older managed install and never resolves it as qualified", 
  });
  fs.writeFileSync(path.join(older, "install-integrity.json"), record);
  fs.symlinkSync(path.join("versions", "older"), path.join(root, "current"), "dir");
+ return { root, record };
+}
+
+// P: the unrelated offline failure still uses the general setup wrapper.
+it("upgrades past an older managed install and never resolves it as qualified", async () => {
+ const home = fs.mkdtempSync(path.join(os.tmpdir(), "acp-older-"));
+ const { root, record } = putOlderInstall(home);
  const homeMock = vi.spyOn(os, "homedir").mockReturnValue(home);
  const fetchMock = vi.fn().mockRejectedValue(new Error("offline")); vi.stubGlobal("fetch", fetchMock);
  try {
@@ -104,6 +120,94 @@ it("upgrades past an older managed install and never resolves it as qualified", 
   expect(fs.readFileSync(path.join(root, "current", "install-integrity.json"), "utf8")).toBe(record);
   expect(fs.readdirSync(path.join(root, "versions")).filter((name) => !name.startsWith("."))).toEqual(["older"]);
  } finally { homeMock.mockRestore(); vi.unstubAllGlobals(); fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+it("R/P: installer preserves a genuine validation-shaped refusal and cleans up", async () => {
+ const home = fs.mkdtempSync(path.join(os.tmpdir(), "acp-refusal-"));
+ const { root, record } = putOlderInstall(home);
+ const homeMock = vi.spyOn(os, "homedir").mockReturnValue(home);
+ const before = fs.readlinkSync(path.join(root, "current"));
+ let validationError: unknown;
+ let underStaging = false;
+ const fetchMock = vi.fn(async () => {
+  const versions = path.join(root, "versions");
+  const staging = fs.readdirSync(versions).find(name => name.startsWith(".install-"));
+  if (!staging) throw new Error("fixture staging missing");
+  underStaging = fs.existsSync(path.join(root, ".update-lock"));
+  const release = qualifiedRuntime();
+  const cwd = path.join(versions, staging, "runtime");
+  const previous = process.env;
+  process.env = { HOME: home, HTTPS_PROXY: "http://name@proxy.example" };
+  try {
+   new AntigravityAcpConnection({ cwd, command: path.join(cwd, release.binaryName), args: release.args });
+  } catch (error) { validationError = error; throw error; }
+  finally { process.env = previous; }
+  throw new Error("fixture validation unexpectedly constructed a connection");
+ });
+ vi.stubGlobal("fetch", fetchMock);
+ spawn.mockClear();
+ try {
+  const error: unknown = await installQualifiedRuntime().catch((cause: unknown) => cause);
+  expect(fetchMock.mock.calls.length).toBe(1);
+  expect(underStaging, "update lock acquired").toBe(true);
+  expect(fs.readlinkSync(path.join(root, "current")) === before, "old pointer intact").toBe(true);
+  expect(fs.readFileSync(path.join(root, "current", "install-integrity.json"), "utf8") === record, "old record intact").toBe(true);
+  expect(fs.readdirSync(path.join(root, "versions"))).toEqual(["older"]);
+  expect(fs.existsSync(path.join(root, ".update-lock")), "update lock released").toBe(false);
+  expect(error instanceof errors.AntigravityAcpError && error.code === "spawn" && error === validationError, "original validation refusal").toBe(true);
+  expect(spawn.mock.calls.length).toBe(0);
+  expect(error instanceof Error && !("cause" in error) && error.message === errors.ANTIGRAVITY_PROXY_REFUSAL_MESSAGE, "undecorated refusal").toBe(true);
+ } finally { homeMock.mockRestore(); vi.unstubAllGlobals(); fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")
+.each(["ordinary ambient", "explicit override"] as const)("R/P: Claude preserves its fixed launch and profile with %s settings", async (mode) => {
+ const home = fs.mkdtempSync(path.join(os.tmpdir(), "acp-claude-boundary-"));
+ const homeMock = vi.spyOn(os, "homedir").mockReturnValue(home);
+ const launch = agyCliLaunch("darwin-aarch64");
+ const capture = "PI_ANTIGRAVITY_OAUTH_CAPTURE_FILE";
+ const env = { HOME: home, PATH: "/fixture-path", GEMINI_HOME: "/fixture-gemini", BROWSER: "/fixture-browser", [capture]: "/fixture-capture", AGY_ACP_FORCE_FILE_STORAGE: "1", GH_TOKEN: "fixture" };
+ const overrides: Partial<AntigravityConnectionOptions> = mode === "explicit override" ? {
+  env, googleLogin: "manual", command: process.execPath, args: ["fixture"], expectedIdentity: { name: "fixture", version: "0.0.0" },
+ } : {};
+ let fixedLaunch = false;
+ let basic = false;
+ let extras: string[] = [];
+ const child = Object.assign(new EventEmitter(), {
+  stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null,
+  kill: () => child.emit("exit", 0, null),
+ });
+ spawn.mockImplementation((command, args, options) => {
+  const expected = [...launch.args, "--app-data-dir", AGY_CLAUDE_PROFILE];
+  fixedLaunch = command === launch.command && args.length === expected.length && expected.every((arg, i) => arg === args[i]);
+  basic = options.env?.HOME === env.HOME && options.env?.PATH === env.PATH;
+  extras = ["GEMINI_HOME", "BROWSER", capture, "AGY_ACP_FORCE_FILE_STORAGE", "GH_TOKEN"].filter(name => Object.hasOwn(options.env ?? {}, name));
+  return child;
+ });
+ child.stdin.once("data", chunk => {
+  const { id } = JSON.parse(chunk.toString());
+  child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result: {
+   protocolVersion: 1, agentInfo: { name: launch.agentName, version: AGY_CLAUDE_QUALIFIED_VERSION },
+  } }) + "\n");
+ });
+ let connection: AntigravityAcpConnection | undefined;
+ try {
+  const previous = process.env;
+  process.env = env;
+  try { connection = agyClaudeConnection({ cwd: home, ...overrides }); }
+  finally { process.env = previous; }
+  const initialized = await connection.initialize();
+  expect(initialized.agentInfo?.name === launch.agentName && initialized.agentInfo?.version === AGY_CLAUDE_QUALIFIED_VERSION).toBe(true);
+  expect(fixedLaunch).toBe(true);
+  const settings = fs.readFileSync(path.join(home, ".gemini", AGY_CLAUDE_PROFILE, "settings.json"), "utf8");
+  expect(settings === `${JSON.stringify(AGY_CLAUDE_SETTINGS, null, 2)}\n`, "fixed disposable profile settings").toBe(true);
+  expect(basic).toBe(true);
+  expect(extras).toEqual([]);
+ } finally {
+  await connection?.close();
+  child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+  spawn.mockReset(); homeMock.mockRestore(); fs.rmSync(home, { recursive: true, force: true });
+ }
 });
 
 it("resolves only the qualified immutable install, ignoring ambient binaries", () => {

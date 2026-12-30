@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { PiMcpBridge } from "../src/mcp/bridge.js";
 import { AntigravityRuntime, type AntigravityStreamOptions, MANAGED_AUTH_MARKER } from "../src/runtime.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
 
 // The time limit of one model reply across the Pi turns of a prompt. The real runtime, connection and
 // child process; the bridge request handler is called directly, without a listening socket.
@@ -147,6 +148,8 @@ async function finish(writer: Writer, pid: number) {
 }
 
 describe("the time limit of one reply", () => {
+	isolateOfflineNetwork();
+
 	it("starts afresh with each returned result", async () => {
 		const first = await start(opening, owned);
 		const one = await toolReply(first.writer, 1, first.sentAt, 400);

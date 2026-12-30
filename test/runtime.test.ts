@@ -1,4 +1,5 @@
 import { RequestError } from "@agentclientprotocol/sdk";
+import type { SpawnOptions } from "node:child_process";
 import type { AssistantMessage, Context, Message, Model } from "@earendil-works/pi-ai";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,11 +12,25 @@ import { PiMcpBridge } from "../src/mcp/bridge.js";
 import { promptTextBytes } from "../src/stream/budget.js";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
+import * as errors from "../src/acp/errors.js";
+import { HeadlessOAuthRelay } from "../src/acp/headless-oauth.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import {
 	AntigravityRuntime,
 	MANAGED_AUTH_MARKER,
+	type ManualGoogleLoginInteraction,
 } from "../src/runtime.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
+
+let inspectRuntimeSpawn: ((command: string, args: readonly string[], options: SpawnOptions) => void) | undefined;
+vi.mock("node:child_process", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:child_process")>();
+	const spawn = ((command: string, args: readonly string[], options: SpawnOptions) => {
+		inspectRuntimeSpawn?.(command, args, options);
+		return actual.spawn(command, args, options);
+	}) as typeof actual.spawn;
+	return { ...actual, spawn, default: { ...actual, spawn } };
+});
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
 const model: Model<"antigravity-acp"> = {
@@ -73,7 +88,193 @@ async function budgetTurn(harness: ReturnType<typeof budgetHarness>, messages: M
 	return writer.message;
 }
 
+describe("subscription launch policy in AntigravityRuntime", () => {
+	isolateOfflineNetwork();
+	const captureName = "PI_ANTIGRAVITY_OAUTH_CAPTURE_FILE";
+	const noInteraction = {
+		showAuthorizationUrl: () => { throw new Error("unexpected authorization URL"); },
+		promptForCallback: async () => { throw new Error("unexpected callback request"); },
+	};
+	function withAmbient<T>(env: NodeJS.ProcessEnv, start: () => T): T {
+		const previous = process.env;
+		process.env = env;
+		try { return start(); }
+		finally { process.env = previous; }
+	}
+
+	it.each(["browser", "manual", "discovery"] as const)("R/P: %s admits only its own login settings", async (route) => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-login-boundary-"));
+		const ambient = {
+			HOME: directory, GEMINI_HOME: path.join(directory, "gemini"), PATH: "/usr/bin:/bin",
+			PI_ANTIGRAVITY_ACP_OAUTH_MODE: route, BROWSER: "/fixture-browser", [captureName]: "/spoofed-capture",
+			DISPLAY: ":7", WAYLAND_DISPLAY: "fixture-display", XDG_RUNTIME_DIR: "/fixture-runtime",
+			SSH_CONNECTION: "fixture", XAUTHORITY: "/fixture-xauth", UNRELATED_RELAY_INPUT: "fixture",
+		};
+		const runtime = new AntigravityRuntime(options => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }));
+		let observed: { home: boolean; browser: boolean; gui: boolean; relay: boolean; unrelated: string[]; loginOnly: string[] } | undefined;
+		let relayDirectory: string | undefined;
+		inspectRuntimeSpawn = (command, args, { env = {} }) => {
+			if (command !== process.execPath || args[0] !== fakeAgent) throw new Error("refusing non-fixture spawn");
+			const browser = env.BROWSER;
+			if (browser && browser !== ambient.BROWSER) relayDirectory = path.dirname(browser);
+			observed = {
+				home: env.HOME === ambient.HOME && (route === "discovery" || env.GEMINI_HOME === ambient.GEMINI_HOME),
+				browser: browser === ambient.BROWSER,
+				gui: (["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"] as const).every(name => env[name] === ambient[name]),
+				relay: !!relayDirectory && !!browser && !!env[captureName] && env[captureName] !== ambient[captureName] &&
+					path.dirname(env[captureName]) === relayDirectory && env.PATH === `${relayDirectory}${path.delimiter}${ambient.PATH}` &&
+					fs.existsSync(browser) && fs.existsSync(path.join(relayDirectory, "xdg-open")),
+				unrelated: ["PI_ANTIGRAVITY_ACP_OAUTH_MODE", "SSH_CONNECTION", "XAUTHORITY", "UNRELATED_RELAY_INPUT"].filter(name => Object.hasOwn(env, name)),
+				loginOnly: ["GEMINI_HOME", "BROWSER", captureName, "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"].filter(name => Object.hasOwn(env, name)),
+			};
+		};
+		try {
+			await withAmbient(ambient, () => route === "discovery"
+				? runtime.discoverModels(MANAGED_AUTH_MARKER)
+				: runtime.loginGoogle(undefined, undefined, noInteraction));
+			expect(observed?.home).toBe(true);
+			expect(observed?.browser).toBe(route === "browser");
+			expect(observed?.gui).toBe(route === "browser");
+			expect(observed?.relay).toBe(route === "manual");
+			if (route === "manual") expect(relayDirectory !== undefined && !fs.existsSync(relayDirectory), "relay disposed").toBe(true);
+			expect(observed?.loginOnly).toEqual(route === "browser"
+				? ["GEMINI_HOME", "BROWSER", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+				: route === "manual" ? ["GEMINI_HOME", "BROWSER", captureName] : []);
+			expect(observed?.unrelated).toEqual([]);
+		} finally { inspectRuntimeSpawn = undefined; await runtime.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+	});
+
+	it.each(["P: supplied constructor error", "R: genuine proxy refusal"] as const)("%s reaches discovery and one stream", async (label) => {
+		const supplied = label.startsWith("P:");
+		const marker = new Error("fixture construction failure");
+		let spawnCount = 0;
+		inspectRuntimeSpawn = () => { spawnCount++; throw new Error("fixture spawn boundary"); };
+		const prompt = vi.spyOn(AntigravityAcpConnection.prototype, "prompt");
+		const runtime = new AntigravityRuntime(options => {
+			if (supplied) throw marker;
+			return new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent], env: { HTTPS_PROXY: "http://name@proxy.example" } });
+		});
+		try {
+			const discoveryError: unknown = await runtime.discoverModels(MANAGED_AUTH_MARKER).catch((error: unknown) => error);
+			const writer = runtime.stream(model, { messages: [budgetText("fixture")] }, { sessionId: "proxy-policy", apiKey: MANAGED_AUTH_MARKER });
+			const events: string[] = [];
+			for await (const event of writer.stream) events.push(event.type);
+			expect(events.filter(type => type === "done" || type === "error")).toEqual(["error"]);
+			expect(events.at(-1)).toBe("error");
+			expect(prompt.mock.calls.length).toBe(0);
+			expect((await runtime.snapshot()).bindings).toBe(0);
+			expect(spawnCount).toBe(0);
+			if (supplied) expect(discoveryError === marker).toBe(true);
+			else {
+				expect(discoveryError instanceof errors.AntigravityAcpError && discoveryError.code === "spawn", "discovery spawn error").toBe(true);
+				expect(discoveryError instanceof Error && !("cause" in discoveryError) && discoveryError.message === errors.ANTIGRAVITY_PROXY_REFUSAL_MESSAGE, "undecorated refusal").toBe(true);
+			}
+			expect(writer.message.errorMessage === (supplied ? marker.message : errors.ANTIGRAVITY_PROXY_REFUSAL_MESSAGE), "stream message preserved").toBe(true);
+		} finally { inspectRuntimeSpawn = undefined; prompt.mockRestore(); await runtime.close(); }
+	});
+
+	it.each([false, true])("R: disposes the manual relay on synchronous refusal (disposal also throws: %s)", async (disposeThrows) => {
+		let relayDirectory: string | undefined;
+		let refused: unknown;
+		let spawnCount = 0;
+		inspectRuntimeSpawn = () => { spawnCount++; throw new Error("fixture spawn boundary"); };
+		const dispose = HeadlessOAuthRelay.prototype.dispose;
+		const disposal = vi.spyOn(HeadlessOAuthRelay.prototype, "dispose").mockImplementation(function (this: HeadlessOAuthRelay) {
+			dispose.call(this);
+			if (disposeThrows) throw new Error("fixture disposal failure");
+		});
+		const runtime = new AntigravityRuntime(options => {
+			relayDirectory = options.env?.BROWSER ? path.dirname(options.env.BROWSER) : undefined;
+			try {
+				return new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] });
+			} catch (error) { refused = error; throw error; }
+		});
+		try {
+			const error = await withAmbient({ PI_ANTIGRAVITY_ACP_OAUTH_MODE: "manual", HTTPS_PROXY: "http://name@proxy.example" },
+				() => runtime.loginGoogle(undefined, undefined, noInteraction)).catch((cause: unknown) => cause);
+			expect(disposal.mock.calls.length).toBe(1);
+			expect(relayDirectory !== undefined && !fs.existsSync(relayDirectory), "relay disposed").toBe(true);
+			expect(spawnCount).toBe(0);
+			expect(error instanceof errors.AntigravityAcpError && error.code === "spawn" && error === refused, "original refusal").toBe(true);
+			expect(error instanceof Error && !("cause" in error) && error.message === errors.ANTIGRAVITY_PROXY_REFUSAL_MESSAGE, "exact refusal").toBe(true);
+		} finally {
+			inspectRuntimeSpawn = undefined; disposal.mockRestore(); await runtime.close();
+			// Clean the fixture's own relay on the old code, which never calls dispose here.
+			if (relayDirectory && path.dirname(relayDirectory) === os.tmpdir() && path.basename(relayDirectory).startsWith("pi-antigravity-oauth-")) {
+				fs.rmSync(relayDirectory, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it.each([false, true])("P/R: closes the completed login connection even if relay disposal throws (%s)", async (disposeThrows) => {
+		const dispose = HeadlessOAuthRelay.prototype.dispose;
+		const disposal = vi.spyOn(HeadlessOAuthRelay.prototype, "dispose").mockImplementation(function (this: HeadlessOAuthRelay) {
+			dispose.call(this);
+			if (disposeThrows) throw new Error("fixture disposal failure");
+		});
+		const close = vi.fn(async () => {});
+		const newSession = vi.fn(async () => {});
+		const runtime = new AntigravityRuntime(() => ({
+			initialize: async () => ({ authMethods: [{ id: "oauth-personal" }] }), authenticate: async () => {}, newSession, close,
+		} as unknown as AntigravityAcpConnection));
+		try {
+			const error = await withAmbient({ PI_ANTIGRAVITY_ACP_OAUTH_MODE: "manual" },
+				() => runtime.loginGoogle(undefined, undefined, noInteraction)).catch((cause: unknown) => cause);
+			if (!disposeThrows) expect(error === undefined, "normal login succeeds").toBe(true);
+			expect(newSession.mock.calls.length).toBe(1);
+			expect(disposal.mock.calls.length).toBe(1);
+			expect(close.mock.calls.length).toBe(1);
+		} finally { disposal.mockRestore(); await runtime.close(); }
+	});
+
+	it.each([
+		["initialization", "disposal"], ["authentication", "disposal"], ["callback", "disposal"],
+		["session creation", "disposal"], ["session creation", "close"],
+		["successful sign-in", "disposal"], ["successful sign-in", "close"],
+	] as const)("reports the right error after %s when %s fails", async (stage, cleanup) => {
+		const primary = new Error("fixture sign-in failure");
+		const cleanupError = new Error("fixture cleanup failure");
+		const pending = new Promise<never>(() => {});
+		const wait = vi.spyOn(HeadlessOAuthRelay.prototype, "waitForAuthorization").mockImplementation(() => pending);
+		const forward = vi.spyOn(HeadlessOAuthRelay.prototype, "forwardCallback").mockRejectedValue(primary);
+		const dispose = HeadlessOAuthRelay.prototype.dispose;
+		const disposal = vi.spyOn(HeadlessOAuthRelay.prototype, "dispose").mockImplementation(function (this: HeadlessOAuthRelay) {
+			dispose.call(this);
+			if (cleanup === "disposal") throw cleanupError;
+		});
+		const close = vi.fn(async () => { if (cleanup === "close") throw cleanupError; });
+		const runtime = new AntigravityRuntime(() => ({
+			initialize: async () => {
+				if (stage === "initialization") throw primary;
+				return { authMethods: [{ id: "oauth-personal" }] };
+			},
+			authenticate: async () => {
+				if (stage === "authentication") throw primary;
+				if (stage === "callback") return pending;
+			},
+			newSession: async () => { if (stage === "session creation") throw primary; },
+			close,
+		} as unknown as AntigravityAcpConnection));
+		let interaction: ManualGoogleLoginInteraction = noInteraction;
+		if (stage === "callback") {
+			const redirectUrl = new URL("http://127.0.0.1:1/callback");
+			wait.mockResolvedValue({ url: "https://example.test/authorize", redirectUrl, state: "fixture" });
+			interaction = { showAuthorizationUrl: () => {}, promptForCallback: async () => redirectUrl.href };
+		}
+		try {
+			const error: unknown = await withAmbient({ SSH_TTY: "fixture" },
+				() => runtime.loginGoogle(undefined, undefined, interaction)).catch((cause: unknown) => cause);
+			expect(disposal).toHaveBeenCalledTimes(1);
+			expect(close).toHaveBeenCalledTimes(1);
+			if (stage === "callback") expect(forward).toHaveBeenCalledTimes(1);
+			expect(error).toBe(stage === "successful sign-in" ? cleanupError : primary);
+		} finally { wait.mockRestore(); forward.mockRestore(); disposal.mockRestore(); await runtime.close(); }
+	});
+});
+
 describe("AntigravityRuntime", () => {
+	isolateOfflineNetwork();
+
 	it.each([false, true])("reserves only tool descriptors actually advertised (HTTP: %s)", async (http) => {
 		const start = vi.spyOn(PiMcpBridge.prototype, "start").mockImplementation(async function (this: PiMcpBridge) {
 			return this.empty ? undefined : { type: "http", name: "pi-bridge", url: "http://127.0.0.1:1/mcp", headers: [] };
@@ -494,6 +695,7 @@ describe("AntigravityRuntime", () => {
 		}
 	});
 
+	// P: existing fake loopback callback, including the actual capture helper.
 	it("relays Google login through Pi on a headless host", async () => {
 		const previousMode = process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE;
 		process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE = "manual";
@@ -528,6 +730,7 @@ describe("AntigravityRuntime", () => {
 		}
 	});
 
+	// P: existing cached login completes with no user interaction.
 	it("does not prompt when headless login reuses cached authentication", async () => {
 		const previousMode = process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE;
 		process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE = "manual";

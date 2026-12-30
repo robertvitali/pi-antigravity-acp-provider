@@ -7,6 +7,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const scenario = process.argv[2];
+const requestLogFlag = "--request-log=";
+const requestLog = process.argv.slice(3).find((arg) => arg.startsWith(requestLogFlag))?.slice(requestLogFlag.length);
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let model = "auto";
 let mode = "default";
@@ -32,7 +34,7 @@ for await (const line of rl) {
 	}
 	const { id, method, params } = message;
 	// Optional request log so tests can prove which requests reached the agent.
-	if (process.env.FAKE_AGENT_RECORD && method !== undefined) appendFileSync(process.env.FAKE_AGENT_RECORD, `${method}\n`);
+	if (requestLog && method !== undefined) appendFileSync(requestLog, `${method}\n`);
 	if (scenario === "boundary-wire" && ["initialize", "session/new", "session/load", "session/resume"].includes(method)) {
 		const valid = method === "initialize"
 			? params.clientCapabilities?.fs?.readTextFile === false && params.clientCapabilities?.fs?.writeTextFile === false && params.clientCapabilities?.terminal === false

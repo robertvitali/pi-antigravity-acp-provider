@@ -327,11 +327,14 @@ export class AntigravityRuntime {
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
 		const useManualOAuth = manualInteraction !== undefined && shouldUseHeadlessOAuth();
 		const relay = useManualOAuth ? new HeadlessOAuthRelay() : undefined;
-		const connection = this.connectionFactory({
-			cwd: process.cwd(),
-			...(relay ? { env: relay.env } : {}),
-		});
+		let connection: AntigravityAcpConnection | undefined;
+		let loginFailed = false;
 		try {
+			connection = this.connectionFactory({
+				cwd: process.cwd(),
+				googleLogin: relay ? "manual" : "browser",
+				...(relay ? { env: relay.env } : {}),
+			});
 			const initialize = await connection.initialize();
 			const method = initialize.authMethods?.find((candidate) => candidate.id === "oauth-personal");
 			if (!method) throw new AntigravityAcpError("auth", "Antigravity ACP did not advertise Google login");
@@ -369,9 +372,19 @@ export class AntigravityRuntime {
 			}
 			await authentication;
 			await connection.newSession(process.cwd(), signal);
+		} catch (error) {
+			loginFailed = true;
+			throw error;
 		} finally {
-			relay?.dispose();
-			await connection.close();
+			try {
+				try {
+					relay?.dispose();
+				} finally {
+					await connection?.close();
+				}
+			} catch (error) {
+				if (!loginFailed) throw error;
+			}
 		}
 	}
 

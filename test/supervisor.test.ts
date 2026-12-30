@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { AntigravityProcess, resolveSupervisorEntry } from "../src/acp/process.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
 
 const parentFixture = fileURLToPath(new URL("./fixtures/watchdog-parent.mjs", import.meta.url));
 const agentFixture = fileURLToPath(new URL("./fixtures/long-agent.mjs", import.meta.url));
@@ -26,6 +27,8 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform === "win32")("parent-death supervisor", () => {
+	isolateOfflineNetwork();
+
 	it("escalates from TERM to KILL for a stuck direct child", async () => {
 		const child = new AntigravityProcess({
 			cwd: process.cwd(),

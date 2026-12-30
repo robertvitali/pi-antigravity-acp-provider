@@ -10,6 +10,7 @@ import {
 	relayScanner, stillAlive, stillRecorded, textStopReason, unapprovedModel, usageBuckets,
 	type QualificationHooks, type QualificationTarget,
 } from "./agy-cli-qualification.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
 
 const fixture = fileURLToPath(new URL("./fixtures/fake-agy-cli.mjs", import.meta.url));
 const VERSION = "1.5.30";
@@ -62,6 +63,8 @@ afterEach(() => {
 });
 
 describe("agy CLI qualification runner (offline dry run)", () => {
+	isolateOfflineNetwork();
+
 	it("passes every gated item against a well-behaved agent within the planned budget", async () => {
 		const target = fakeTarget("ok");
 		const result = await runQualification(target);
@@ -505,6 +508,8 @@ function sentPrompts(target: QualificationTarget): number {
 }
 
 describe("agy CLI qualification runner, permission-layer batch (offline dry run)", () => {
+	isolateOfflineNetwork();
+
 	it.each(["d-ok", "d-path-form", "d-ask-first"])("passes when the probe command is asked for and refused (%s)", async (scenario) => {
 		const target = dTarget(scenario);
 		const result = await runQualification(target);

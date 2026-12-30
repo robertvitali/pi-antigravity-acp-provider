@@ -10,7 +10,7 @@ import { Open, type File as ZipFile } from "unzipper";
 import { loadConfig, type RuntimeUpdateMode } from "../config.js";
 import { resolveAntigravityAcpLaunch, type AntigravityLaunch } from "./antigravity.js";
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./connection.js";
-import { AntigravityAcpError } from "./errors.js";
+import { ANTIGRAVITY_PROXY_REFUSAL_MESSAGE, AntigravityAcpError } from "./errors.js";
 import {
 	compareRuntimeVersions,
 	latestManifestRelease,
@@ -196,8 +196,9 @@ export function ensureAgyClaudeProfile(profileDir = agyClaudeProfileDir()): void
 export function agyClaudeConnection(options: AntigravityConnectionOptions): AntigravityAcpConnection {
 	const launch = agyCliLaunch();
 	ensureAgyClaudeProfile();
+	const { googleLogin: _googleLogin, ...launchOptions } = options;
 	return new AntigravityAcpConnection({
-		...options,
+		...launchOptions,
 		command: launch.command,
 		args: [...launch.args, "--app-data-dir", AGY_CLAUDE_PROFILE],
 		expectedIdentity: { name: launch.agentName, version: AGY_CLAUDE_QUALIFIED_VERSION },
@@ -418,6 +419,8 @@ async function installRuntime(
 			return { version: release.version, changed, binary };
 		});
 	} catch (cause) {
+		if (cause instanceof AntigravityAcpError && cause.code === "spawn" &&
+			cause.message === ANTIGRAVITY_PROXY_REFUSAL_MESSAGE && !("cause" in cause)) throw cause;
 		throw new AntigravityAcpError(
 			"spawn",
 			`Google Antigravity ACP setup failed: ${cause instanceof Error ? cause.message : String(cause)}. Set AGY_ACP_BIN to a trusted manual installation if needed.`,

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
 
 // The only way to shorten the limit: replace the module that holds it.
 vi.mock("../src/acp/prompt-limit.js", () => ({ PROMPT_TIMEOUT_MS: 2_000 }));
@@ -16,6 +17,8 @@ const paths: Array<[string, () => AbortSignal | undefined]> = [
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 describe("prompt deadline", () => {
+	isolateOfflineNetwork();
+
 	let connection: AntigravityAcpConnection;
 	let sessionId: string;
 	const unhandled: unknown[] = [];

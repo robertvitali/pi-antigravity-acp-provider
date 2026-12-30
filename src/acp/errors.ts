@@ -1,5 +1,8 @@
 import type { AcpUpdateLabel } from "./events.js";
 
+export const ANTIGRAVITY_PROXY_REFUSAL_MESSAGE =
+	"Antigravity did not start because a proxy setting contains credentials or is unclear. Use a proxy address without credentials and check the proxy settings.";
+
 export type AntigravityAcpErrorCode =
 	| "aborted"
 	| "auth"

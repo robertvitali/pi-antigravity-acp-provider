@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const CAPTURE_ENV = "PI_ANTIGRAVITY_OAUTH_CAPTURE_FILE";
+export const CAPTURE_ENV = "PI_ANTIGRAVITY_OAUTH_CAPTURE_FILE";
 const CAPTURE_TIMEOUT_MS = 30_000;
 const MAX_CAPTURE_BYTES = 64 * 1024;
 

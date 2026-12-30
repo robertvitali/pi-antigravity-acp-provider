@@ -2,14 +2,44 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AntigravityAcpError } from "../src/acp/errors.js";
+import { isolateOfflineNetwork } from "./fixtures/offline-network.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
 
+describe("ordinary fake launch with an ambient proxy", () => {
+	const invalidProxy = "not a proxy address";
+	beforeEach(() => {
+		vi.stubEnv("HTTPS_PROXY", invalidProxy);
+		return () => {
+			try {
+				expect(process.env.HTTPS_PROXY === invalidProxy).toBe(true);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		};
+	});
+	describe("offline", () => {
+		isolateOfflineNetwork();
+
+		it("initializes despite a synthetic invalid proxy", async () => {
+			expect(Object.hasOwn(process.env, "HTTPS_PROXY")).toBe(false);
+			const connection = new AntigravityAcpConnection({ cwd: path.dirname(fakeAgent), command: process.execPath, args: [fakeAgent] });
+			try {
+				await expect(connection.initialize()).resolves.toMatchObject({ agentInfo: { name: "fake-gemini" } });
+			} finally {
+				await connection.close();
+			}
+		});
+	});
+});
+
 describe("AntigravityAcpConnection", () => {
+	isolateOfflineNetwork();
+
 	it("disables native tools for new, loaded and resumed sessions", async () => {
 		const connection = new AntigravityAcpConnection({ cwd: path.dirname(fakeAgent), command: process.execPath, args: [fakeAgent, "boundary-wire"] });
 		try {
@@ -141,8 +171,7 @@ describe("AntigravityAcpConnection", () => {
 			const connection = new AntigravityAcpConnection({
 				cwd: path.dirname(fakeAgent),
 				command: process.execPath,
-				args: [fakeAgent, scenario],
-				env: { ...process.env, FAKE_AGENT_RECORD: record },
+				args: [fakeAgent, scenario, `--request-log=${record}`],
 				...(expectedIdentity === undefined ? {} : { expectedIdentity: expectedIdentity as typeof cli }),
 			});
 			const requests = () => (fs.existsSync(record) ? fs.readFileSync(record, "utf8").split("\n").filter(Boolean) : []);
@@ -344,8 +373,7 @@ describe("AntigravityAcpConnection", () => {
 			const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-identity-"));
 			const record = path.join(directory, "requests.log");
 			const drifting = new AntigravityAcpConnection({
-				cwd: path.dirname(fakeAgent), command: process.execPath, args: [fakeAgent, "identity-cli"],
-				env: { ...process.env, FAKE_AGENT_RECORD: record },
+				cwd: path.dirname(fakeAgent), command: process.execPath, args: [fakeAgent, "identity-cli", `--request-log=${record}`],
 				expectedIdentity: { ...cli, version: "9.8.8" },
 				onVersionDrift: (version) => { seen.push(version); throw new Error("listener failure must not block"); },
 			});
